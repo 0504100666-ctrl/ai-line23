@@ -51,22 +51,72 @@ function timeout(p, ms, label) {
   return Promise.race([p, t]).finally(() => clearTimeout(id));
 }
 
-// שולח את השאלה (טקסט) ל-Claude ומחזיר את התשובה.
-async function askClaude(transcript, history, info = {}) {
-  const messages = [];
-  for (const h of history) messages.push({ role: 'user', content: h.user }, { role: 'assistant', content: h.reply });
-  messages.push({ role: 'user', content: 'שאלת המתקשר (תמלול של הקלטה טלפונית, ייתכנו בו שגיאות שמיעה): ' + transcript });
-  const body = { model: claudeModel, max_tokens: 1500, system: INSTRUCTION + '\n\n' + SPOKEN + ' החזר את התשובה בלבד.', messages };
-  if (claudeWebSearch) body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 2 }];
+// ספריא: חיפוש וקריאת מקורות דרך הממשק הפתוח שלהם. SEFARIA=off מכבה.
+const sefariaOn = env('SEFARIA').toLowerCase() !== 'off';
+const SEFARIA_TOOLS = [
+  { name: 'sefaria_search', description: 'חיפוש בספרי הקודש בספריא (תנ"ך, משנה, גמרא, רמב"ם, טור, שולחן ערוך, משנה ברורה, מפרשים ועוד). כתוב 2 עד 4 מילים בלשון הספרים. מחזיר מראי מקומות וקטע קצר מכל אחד.', input_schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+  { name: 'sefaria_text', description: 'קריאת הטקסט המלא של מקור בספריא לפי מראה המקום באנגלית כפי שהחזיר החיפוש, למשל "Shulchan Arukh, Orach Chayim 562:1".', input_schema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] } }
+];
+const stripTags = t => String(t || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+async function sefariaTool(name, input) {
+  try {
+    if (name === 'sefaria_search') {
+      const r = await timeout(fetch('https://www.sefaria.org/api/search-wrapper', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: String(input.query || ''), type: 'text', field: 'naive_lemmatizer', size: 6, slop: 10, source_proj: ['ref', 'heRef'] }) }), 8000, 'sefaria search');
+      const j = await r.json();
+      const hits = (j.hits?.hits || []).map(h => ({ ref: h._source?.ref, heRef: h._source?.heRef, text: stripTags((h.highlight && Object.values(h.highlight)[0] || []).join(' ')).slice(0, 300) }));
+      return hits.length ? JSON.stringify(hits) : 'לא נמצאו תוצאות. נסה מילים אחרות או קצרות יותר.';
+    }
+    if (name === 'sefaria_text') {
+      const r = await timeout(fetch('https://www.sefaria.org/api/v3/texts/' + encodeURIComponent(String(input.ref || '')) + '?version=hebrew'), 8000, 'sefaria text');
+      if (!r.ok) return 'המקור לא נמצא.';
+      const j = await r.json();
+      const flat = v => Array.isArray(v) ? v.flat(Infinity).join(' ') : v;
+      return JSON.stringify({ heRef: j.heRef, text: stripTags(flat((j.versions || [])[0]?.text)).slice(0, 2000) });
+    }
+  } catch (e) { return 'שגיאה בגישה לספריא: ' + e.message; }
+  return 'כלי לא מוכר.';
+}
+const CLAUDE_RULES = [
+  'שאלה שאינה בתורה (בישול, ניקיון, קניות, חוק, בריאות, טכנולוגיה וכדומה): ענה כעוזר רגיל, ענייני ומעשי, בלי לחפש בספריא ובלי לקשר את התשובה להלכה או לתורה, אלא אם המתקשר ביקש זאת במפורש.',
+  sefariaOn ? 'שאלה בתורה, בהלכה או במחשבה: חפש קודם בספריא (sefaria_search, ולפי הצורך קרא את המקור עם sefaria_text), וענה לפי מה שמצאת. פתח את התשובה במקורות שמצאת ובמה שכתוב בהם, ורק אחר כך הסבר. אם לא מצאת מקור בספריא, ענה מהידע הכללי ואמור במפורש "לא מצאתי מקור בספריא".' : '',
+  'כתוב מראי מקומות במילים, למשל: שולחן ערוך אורח חיים סימן תקס"ב סעיף א, מסכת תענית דף י"ב עמוד ב.'
+].filter(Boolean).join('\n');
+
+async function claudeCall(body) {
   const r = await timeout(fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01' },
     body: JSON.stringify(body)
-  }), Number(env('CLAUDE_TIMEOUT_MS') || 30000), 'claude');
+  }), Number(env('CLAUDE_TIMEOUT_MS') || 20000), 'claude');
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error('Claude ' + r.status + ': ' + (j?.error?.message || '')), { status: r.status === 429 || r.status === 529 ? 429 : r.status });
-  info.model = claudeModel;
-  return (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(' ').trim();
+  return j;
+}
+
+// שולח את השאלה (טקסט) ל-Claude, נותן לו לחפש בספריא, ומחזיר את התשובה.
+async function askClaude(transcript, history, info = {}) {
+  const messages = [];
+  for (const h of history) messages.push({ role: 'user', content: h.user }, { role: 'assistant', content: h.reply });
+  messages.push({ role: 'user', content: 'שאלת המתקשר (תמלול של הקלטה טלפונית, ייתכנו בו שגיאות שמיעה): ' + transcript });
+  const tools = [...(sefariaOn ? SEFARIA_TOOLS : []), ...(claudeWebSearch ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: 2 }] : [])];
+  const system = INSTRUCTION + '\n\n' + CLAUDE_RULES + '\n\n' + SPOKEN + ' החזר את התשובה בלבד.';
+  const deadline = Date.now() + Number(env('CLAUDE_TOTAL_MS') || 40000);
+  info.model = claudeModel; info.searches = [];
+  for (let round = 0; round < 5; round++) {
+    // כשהזמן או הסבבים נגמרים, מבקשים תשובה סופית בלי כלים.
+    const last = round === 4 || Date.now() > deadline - 12000;
+    const body = { model: claudeModel, max_tokens: 1500, system, messages };
+    if (tools.length) { body.tools = tools; if (last) body.tool_choice = { type: 'none' }; }
+    const j = await claudeCall(body);
+    const content = j.content || [];
+    const uses = content.filter(c => c.type === 'tool_use' && c.name.startsWith('sefaria_'));
+    if (j.stop_reason !== 'tool_use' || !uses.length) return content.filter(c => c.type === 'text').map(c => c.text).join(' ').trim();
+    messages.push({ role: 'assistant', content });
+    const results = [];
+    for (const u of uses) { info.searches.push(u.input.query || u.input.ref); results.push({ type: 'tool_result', tool_use_id: u.id, content: await sefariaTool(u.name, u.input) }); }
+    messages.push({ role: 'user', content: results });
+  }
+  return '';
 }
 
 // שולח בקשה ל-Gemini, ועובר בין המודלים והמפתחות כשמכסה נגמרת.
@@ -120,7 +170,7 @@ async function processAudio(buf, history) {
       try { reply = await askClaude(transcript, history, aInfo); }
       catch (e) { console.error('Claude failed, falling back to Gemini:', e.message); reply = await geminiAnswer(); }
     } else reply = await geminiAnswer();
-    return { transcript, reply, models: { transcribe: tInfo.model, answer: aInfo.model } };
+    return { transcript, reply, models: { transcribe: tInfo.model, answer: aInfo.model, searches: aInfo.searches } };
   }
 
   // בלי סינון נושאים: קריאה אחת, מהקלטה לתשובה.
@@ -167,7 +217,7 @@ async function callHandler(call) {
       // מראי מקומות מוקראים באותיות (סימן תיו קוף סמך בית). SPELL_REFERENCES=off מכבה.
       if (env('SPELL_REFERENCES').toLowerCase() !== 'off') reply = spellReferences(reply);
       reply = sanitize(reply) || 'מצטער לא הצלחתי לנסח תשובה נסה שוב';
-      if (logCalls) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', transcript, reply }));
+      if (logCalls) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', sefaria: used.searches || [], transcript, reply }));
       if (!isRefusal(reply)) history.push({ user: transcript, reply });
       conversations.push({ time: new Date().toISOString(), phone, callId: id, user: transcript, gemini: reply });
       if (conversations.length > 1000) conversations.shift();
