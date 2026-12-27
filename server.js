@@ -1,7 +1,7 @@
 import express from 'express';
 import { YemotRouter, ExitError } from 'yemot-router2';
 import { GoogleGenAI } from '@google/genai';
-import { sanitize, normPhone, phoneList, parseJson } from './lib.js';
+import { sanitize, normPhone, phoneList, parseJson, spellReferences } from './lib.js';
 
 const app = express();
 app.use(express.urlencoded({ extended: true }));
@@ -32,18 +32,41 @@ const FILTER = env('FILTER_INSTRUCTION') || 'כלל סינון: אל תספק ת
 // תשובת סירוב לא נשמרת בהיסטוריה, כדי שסירוב אחד לא ישפיע על השאלות הבאות.
 const isRefusal = reply => reply.includes(sanitize(BLOCKED_REPLY)) || reply.includes('הקו מסונן');
 const INSTRUCTION = [FILTER, env('AI_SYSTEM_INSTRUCTION')].filter(Boolean).join('\n\n');
-// תמלול בשלב נפרד, במודלים החזקים בלבד (בלי lite). TRANSCRIBE_SEPARATELY=off מחזיר לקריאה אחת.
-const separateTranscribe = env('TRANSCRIBE_SEPARATELY').toLowerCase() !== 'off';
-const transcribeModels = models.filter(m => !/lite/i.test(m)).length ? models.filter(m => !/lite/i.test(m)) : models;
+// תמלול בשלב נפרד גם בלי Claude: TRANSCRIBE_SEPARATELY=on. ברירת מחדל: קריאה אחת ל-Gemini.
+const separateTranscribe = env('TRANSCRIBE_SEPARATELY').toLowerCase() === 'on';
+// לתמלול: קודם המודלים החזקים, ומודל ה-lite רק כגיבוי אחרון.
+const transcribeModels = [...models.filter(m => !/lite/i.test(m)), ...models.filter(m => /lite/i.test(m))];
 const TRANSCRIBE_PROMPT = 'זוהי הקלטת שמע של שאלה בשיחת טלפון. תמלל אותה במדויק, מילה במילה, בשפה שבה המתקשר דיבר. אל תענה על השאלה ואל תוסיף דבר. החזר את התמלול בלבד.';
 // רישום כל שאלה ותשובה ביומן של Render. LOG_CALLS=off מכבה.
 const logCalls = env('LOG_CALLS').toLowerCase() !== 'off';
+// Claude כותב את התשובות כשמוגדר ANTHROPIC_API_KEY. ריק = Gemini עונה כמו קודם.
+const anthropicKey = env('ANTHROPIC_API_KEY');
+const claudeModel = env('CLAUDE_MODEL') || 'claude-haiku-5-5';
+const claudeWebSearch = env('CLAUDE_WEB_SEARCH').toLowerCase() === 'on';
 const SPOKEN = 'התשובה מיועדת להקראה קולית: טבעית, ברורה וללא Markdown.';
 
 function timeout(p, ms, label) {
   let id;
   const t = new Promise((_, rej) => id = setTimeout(() => rej(Object.assign(new Error('Timeout: ' + label), { status: 408 })), ms));
   return Promise.race([p, t]).finally(() => clearTimeout(id));
+}
+
+// שולח את השאלה (טקסט) ל-Claude ומחזיר את התשובה.
+async function askClaude(transcript, history, info = {}) {
+  const messages = [];
+  for (const h of history) messages.push({ role: 'user', content: h.user }, { role: 'assistant', content: h.reply });
+  messages.push({ role: 'user', content: 'שאלת המתקשר (תמלול של הקלטה טלפונית, ייתכנו בו שגיאות שמיעה): ' + transcript });
+  const body = { model: claudeModel, max_tokens: 1500, system: INSTRUCTION + '\n\n' + SPOKEN + ' החזר את התשובה בלבד.', messages };
+  if (claudeWebSearch) body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 2 }];
+  const r = await timeout(fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify(body)
+  }), Number(env('CLAUDE_TIMEOUT_MS') || 30000), 'claude');
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error('Claude ' + r.status + ': ' + (j?.error?.message || '')), { status: r.status === 429 || r.status === 529 ? 429 : r.status });
+  info.model = claudeModel;
+  return (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(' ').trim();
 }
 
 // שולח בקשה ל-Gemini, ועובר בין המודלים והמפתחות כשמכסה נגמרת.
@@ -82,15 +105,21 @@ async function processAudio(buf, history) {
   const audio = { inlineData: { mimeType: env('YEMOT_AUDIO_MIME_TYPE') || 'audio/wav', data: buf.toString('base64') } };
   const tInfo = {}, aInfo = {};
 
-  // ברירת מחדל: שלב 1 תמלול בלבד, שלב 2 תשובה על התמלול.
-  if (separateTranscribe) {
+  // ברירת מחדל: שלב 1 תמלול בלבד, שלב 2 תשובה על התמלול. עם Claude תמיד כך, כי Claude לא שומע שמע.
+  if (separateTranscribe || anthropicKey) {
     const transcript = sanitize(await generate([audio, { text: TRANSCRIBE_PROMPT }], { useModels: transcribeModels, info: tInfo }));
     if (!transcript) return { transcript: 'הקלטת קול', reply: 'לא הבנתי את השאלה אפשר לנסות שוב', models: tInfo };
     if (blockedTopics) {
       const check = parseJson(await generate([{ text: 'שאלה: ' + transcript + '\nהאם השאלה עוסקת באחד מהנושאים האלה: ' + blockedTopics + '? החזר JSON בלבד: {"blocked":true או false}' }]));
       if (check?.blocked === true) return { transcript, reply: BLOCKED_REPLY, models: { transcribe: tInfo.model } };
     }
-    const reply = await generate([{ text: INSTRUCTION + hist + '\nשאלת המתקשר (תמלול של הקלטה טלפונית): ' + transcript + '\nענה על השאלה. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { library: true, info: aInfo });
+    const geminiAnswer = () => generate([{ text: INSTRUCTION + hist + '\nשאלת המתקשר (תמלול של הקלטה טלפונית): ' + transcript + '\nענה על השאלה. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { library: true, info: aInfo });
+    let reply;
+    if (anthropicKey) {
+      // אם Claude נכשל, Gemini עונה במקומו כדי שהמתקשר לא יישאר בלי תשובה.
+      try { reply = await askClaude(transcript, history, aInfo); }
+      catch (e) { console.error('Claude failed, falling back to Gemini:', e.message); reply = await geminiAnswer(); }
+    } else reply = await geminiAnswer();
     return { transcript, reply, models: { transcribe: tInfo.model, answer: aInfo.model } };
   }
 
@@ -135,6 +164,8 @@ async function callHandler(call) {
       const t0 = Date.now();
       try { const x = await processAudio(buf, history); reply = x.reply; transcript = x.transcript; used = x.models || {}; }
       catch (e) { console.error(e); reply = e.status === 408 ? 'מצטערים לקח יותר מדי זמן לענות נסה שוב' : e.status === 429 ? 'מצטערים אני עמוס כרגע נסה שוב עוד מעט' : 'מצטער הייתה תקלה בעיבוד השאלה אפשר לנסות שוב'; }
+      // מראי מקומות מוקראים באותיות (סימן תיו קוף סמך בית). SPELL_REFERENCES=off מכבה.
+      if (env('SPELL_REFERENCES').toLowerCase() !== 'off') reply = spellReferences(reply);
       reply = sanitize(reply) || 'מצטער לא הצלחתי לנסח תשובה נסה שוב';
       if (logCalls) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', transcript, reply }));
       if (!isRefusal(reply)) history.push({ user: transcript, reply });
