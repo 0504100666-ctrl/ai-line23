@@ -28,6 +28,8 @@ const blockedTopics = env('BLOCKED_TOPICS');
 const BLOCKED_REPLY = env('BLOCKED_REPLY') || 'על זה איני עונה בקו זה';
 // מספרי טלפון מורשים. ריק = כל מתקשר מתקבל.
 const allowedPhones = phoneList(process.env.ALLOWED_PHONES);
+// בני משפחה: מקבלים את ה-AI, בלי הודעות המזכיר, מיילים והקלטת שיעור. השאלות שלהם לא נשלחות לבעל הקו.
+const familyPhones = phoneList(process.env.FAMILY_PHONES);
 const NOT_ALLOWED_REPLY = env('NOT_ALLOWED_REPLY') || 'קו זה פתוח למשתמשים רשומים בלבד';
 
 const clients = apiKeys.map(k => new GoogleGenAI({ apiKey: k }));
@@ -126,7 +128,7 @@ async function askClaude(transcript, history, info = {}) {
 }
 
 // שולח בקשה ל-Gemini. כשמודל נכשל עוברים מיד לבא, וכשהוא מתעכב הבא מצטרף במקביל.
-async function generate(contents, { library = false, useModels = models, info = {} } = {}) {
+async function generate(contents, { library = false, useModels = models, info = {}, ms = perModelTimeout, hedge = hedgeMs } = {}) {
   if (!clients.length) throw Object.assign(new Error('Gemini is not configured'), { status: 400 });
   const queue = [];
   for (const model of useModels) for (let ki = 0; ki < clients.length; ki++) if ((cooldowns.get(model + ':' + ki) || 0) <= Date.now()) queue.push({ model, ki });
@@ -137,7 +139,7 @@ async function generate(contents, { library = false, useModels = models, info = 
     const config = library && fileSearchStore ? { tools: [{ fileSearch: { fileSearchStoreNames: [fileSearchStore] } }] } : library && googleSearch ? { tools: [{ googleSearch: {} }] } : {};
     if (/^gemini-3/.test(model) && !/lite/.test(model)) config.thinkingConfig = { thinkingLevel };
     try {
-      const r = await timeout(clients[ki].models.generateContent({ model, contents, config }), perModelTimeout, key);
+      const r = await timeout(clients[ki].models.generateContent({ model, contents, config }), ms, key);
       const text = (r.text || '').trim();
       if (!text) throw new Error('Empty answer from ' + key);
       cooldowns.delete(key);
@@ -158,7 +160,7 @@ async function generate(contents, { library = false, useModels = models, info = 
       if (next >= queue.length) { if (!running) { done = true; reject(last); } return; }
       running++;
       attempt(queue[next++]).then(r => { if (!done) { done = true; clearTimeout(timer); resolve(r); } }, e => { running--; last = e; start(); });
-      if (next < queue.length) timer = setTimeout(start, hedgeMs);
+      if (next < queue.length) timer = setTimeout(start, hedge);
     };
     start();
   });
@@ -167,17 +169,53 @@ async function generate(contents, { library = false, useModels = models, info = 
 }
 
 // ===== תאריך, מזג אוויר, תרגום =====
-const nowText = () => 'עכשיו ' + new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date()) + ' (שעון ישראל).';
+const HEB_NUM = [[400, 'ת'], [300, 'ש'], [200, 'ר'], [100, 'ק'], [90, 'צ'], [80, 'פ'], [70, 'ע'], [60, 'ס'], [50, 'נ'], [40, 'מ'], [30, 'ל'], [20, 'כ'], [10, 'י'], [9, 'ט'], [8, 'ח'], [7, 'ז'], [6, 'ו'], [5, 'ה'], [4, 'ד'], [3, 'ג'], [2, 'ב'], [1, 'א']];
+const gematria = n => { let r = ''; for (const [v, l] of HEB_NUM) while (n >= v) { if (n === 15) return r + 'טו'; if (n === 16) return r + 'טז'; r += l; n -= v; } return r; };
+function hebrewDate(date) {
+  const x = Object.fromEntries(new Intl.DateTimeFormat('he-IL-u-ca-hebrew', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'long', year: 'numeric' }).formatToParts(date).map(q => [q.type, q.value]));
+  return gematria(Number(x.day)) + ' ב' + x.month + ' ' + gematria(Number(x.year) % 1000);
+}
+const isoDay = d => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(d);
+const nowText = () => {
+  const d = new Date();
+  return 'עכשיו ' + new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d) + ' (שעון ישראל, ' + isoDay(d) + '). התאריך העברי: ' + hebrewDate(d) + ', ומהשקיעה: ' + hebrewDate(new Date(d.getTime() + 86400000)) + '.';
+};
 const defaultCity = env('DEFAULT_CITY') || 'Jerusalem';
 const WEATHER = { 0: 'בהיר', 1: 'בהיר ברובו', 2: 'מעונן חלקית', 3: 'מעונן', 45: 'ערפל', 48: 'ערפל', 51: 'טפטוף קל', 53: 'טפטוף', 55: 'טפטוף חזק', 56: 'טפטוף קפוא', 57: 'טפטוף קפוא', 61: 'גשם קל', 63: 'גשם', 65: 'גשם חזק', 66: 'גשם קפוא', 67: 'גשם קפוא', 71: 'שלג קל', 73: 'שלג', 75: 'שלג כבד', 77: 'גרגרי שלג', 80: 'ממטרים קלים', 81: 'ממטרים', 82: 'ממטרים חזקים', 85: 'ממטרי שלג', 86: 'ממטרי שלג כבדים', 95: 'סופת רעמים', 96: 'סופת רעמים וברד', 99: 'סופת רעמים וברד' };
+const getJson = async (url, label) => { const r = await timeout(fetch(url), 7000, label); if (!r.ok) throw new Error(label + ' HTTP ' + r.status); return r.json(); };
+const findPlace = async place => (await getJson('https://geocoding-api.open-meteo.com/v1/search?count=1&language=he&name=' + encodeURIComponent(place || defaultCity), 'geocoding')).results?.[0];
 async function getWeather(place) {
   try {
-    const get = async url => { const r = await timeout(fetch(url), 7000, 'weather'); if (!r.ok) throw new Error('weather HTTP ' + r.status); return r.json(); };
-    const g = (await get('https://geocoding-api.open-meteo.com/v1/search?count=1&language=he&name=' + encodeURIComponent(place || defaultCity))).results?.[0];
+    const g = await findPlace(place);
     if (!g) return 'המקום לא נמצא.';
-    const d = (await get('https://api.open-meteo.com/v1/forecast?latitude=' + g.latitude + '&longitude=' + g.longitude + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max&timezone=auto&forecast_days=10')).daily;
+    const d = (await getJson('https://api.open-meteo.com/v1/forecast?latitude=' + g.latitude + '&longitude=' + g.longitude + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max&timezone=auto&forecast_days=10', 'weather')).daily;
     return 'תחזית עבור ' + g.name + ':\n' + d.time.map((t, i) => new Intl.DateTimeFormat('he-IL', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' }).format(new Date(t + 'T12:00:00Z')) + ': ' + (WEATHER[d.weather_code[i]] || 'לא ידוע') + ', מ-' + Math.round(d.temperature_2m_min[i]) + ' עד ' + Math.round(d.temperature_2m_max[i]) + ' מעלות, סיכוי לגשם ' + (d.precipitation_probability_max[i] ?? 'לא ידוע') + ' אחוז, רוח עד ' + Math.round(d.wind_speed_10m_max[i]) + ' קמ"ש').join('\n');
   } catch (e) { console.error('[מזג אוויר]', e.message); return 'התחזית אינה זמינה כרגע.'; }
+}
+const ZMANIM = { alotHaShachar: 'עלות השחר', misheyakir: 'משיכיר', sunrise: 'הנץ החמה', sofZmanShmaMGA: 'סוף זמן קריאת שמע מגן אברהם', sofZmanShma: 'סוף זמן קריאת שמע הגר"א', sofZmanTfillaMGA: 'סוף זמן תפילה מגן אברהם', sofZmanTfilla: 'סוף זמן תפילה הגר"א', chatzot: 'חצות היום', minchaGedola: 'מנחה גדולה', minchaKetana: 'מנחה קטנה', plagHaMincha: 'פלג המנחה', sunset: 'שקיעה', tzeit7083deg: 'צאת הכוכבים', tzeit72min: 'צאת הכוכבים רבנו תם (72 דקות)' };
+async function getZmanim(place, date) {
+  try {
+    const g = await findPlace(place);
+    if (!g) return 'המקום לא נמצא.';
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : isoDay(new Date());
+    const j = await getJson('https://www.hebcal.com/zmanim?cfg=json&latitude=' + g.latitude + '&longitude=' + g.longitude + '&tzid=' + encodeURIComponent(g.timezone || 'Asia/Jerusalem') + '&date=' + day, 'zmanim');
+    const t = j.times || j;
+    return 'זמני היום ב' + g.name + ' בתאריך ' + day + ', ' + hebrewDate(new Date(day + 'T10:00:00Z')) + ':\n' + Object.entries(ZMANIM).filter(([k]) => t[k]).map(([k, n]) => n + ': ' + String(t[k]).slice(11, 16)).join('\n');
+  } catch (e) { console.error('[זמנים]', e.message); return 'זמני היום אינם זמינים כרגע.'; }
+}
+const CURRENCY = { ILS: 'שקלים', USD: 'דולר', EUR: 'אירו', GBP: 'לירות שטרלינג', CHF: 'פרנק שוויצרי', JPY: 'ין', CAD: 'דולר קנדי', AUD: 'דולר אוסטרלי', JOD: 'דינר ירדני' };
+async function convertCurrency(amount, from, to) {
+  const n = Number(amount) || 1, a = String(from || 'USD').toUpperCase(), b = String(to || 'ILS').toUpperCase();
+  try {
+    const rates = { ILS: 1 };
+    let day = '';
+    for (const x of (await getJson('https://boi.org.il/PublicApi/GetExchangeRates', 'currency')).exchangeRates || []) { rates[x.key] = x.currentExchangeRate / (x.unit || 1); day = day || x.lastUpdate; }
+    if (!rates[a] || !rates[b]) return 'אין לי שער למטבע הזה';
+    const v = n * rates[a] / rates[b];
+    const num = v >= 100 ? Math.round(v) : Math.round(v * 100) / 100;
+    const spoken = String(num).replace('.', ' נקודה ');
+    return { reply: n + ' ' + (CURRENCY[a] || a) + ' הם ' + spoken + ' ' + (CURRENCY[b] || b) + ', לפי השער היציג של בנק ישראל' + (day ? ' מיום ' + new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', weekday: 'long' }).format(new Date(day)) : '') + ', בבנק או באשראי המחיר יכול להיות שונה', written: n + ' ' + a + ' = ' + num + ' ' + b };
+  } catch (e) { console.error('[מטבע]', e.message); return 'שערי המטבע אינם זמינים כרגע'; }
 }
 const WEATHER_TOOL = { name: 'weather', description: 'תחזית מזג אוויר ל-10 ימים, כולל היום.', input_schema: { type: 'object', properties: { place: { type: 'string', description: 'שם העיר באנגלית' } }, required: ['place'] } };
 const STYLE = [
@@ -197,24 +235,113 @@ const resendKey = env('RESEND_API_KEY');
 const emailTo = env('EMAIL_TO').split(/[\s,;]+/).filter(Boolean);
 const emailFrom = env('EMAIL_FROM') || 'onboarding@resend.dev';
 const htmlSafe = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
-async function sendEmail(kind, phone, items) {
-  if (!resendKey || !emailTo.length || !items.length) return;
-  const secretary = kind === 'secretary';
-  const when = t => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date(t));
-  const text = items.map(x => when(x.time) + (secretary ? '\nהתקשר: ' + (phone || 'מספר חסוי') + '\nסיכום: ' : '\nשאלה: ') + x.question + (secretary ? '\nהשיחה:\n' : '\nתשובה: ') + x.answer).join('\n\n--------------------\n\n');
+async function mail({ to = emailTo, name = 'AI Line', subject, text, replyTo, attachments }) {
+  if (!resendKey || !to.length) return false;
   try {
     const r = await timeout(fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + resendKey, 'content-type': 'application/json' },
       body: JSON.stringify({
-        from: 'AI Line <' + emailFrom + '>', to: emailTo,
-        subject: (secretary ? 'הודעה מהמזכיר: ' : 'קו AI: ') + items[0].question.replace(/\s+/g, ' ').slice(0, 60),
-        text, html: '<div dir="rtl" style="font-family:Arial;font-size:16px;line-height:1.6;text-align:right">' + htmlSafe(text) + '</div>'
+        from: name + ' <' + emailFrom + '>', to, subject: String(subject).replace(/\s+/g, ' ').slice(0, 90), text,
+        html: '<div dir="rtl" style="font-family:Arial;font-size:16px;line-height:1.6;text-align:right">' + htmlSafe(text) + '</div>',
+        ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments ? { attachments } : {})
       })
-    }), 20000, 'email');
+    }), 30000, 'email');
     if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
     console.log('[מייל] נשלח');
-  } catch (e) { console.error('[מייל] נכשל:', e.message); }
+    return true;
+  } catch (e) { console.error('[מייל] נכשל:', e.message); return false; }
+}
+async function sendEmail(kind, phone, items) {
+  if (!items.length) return;
+  const secretary = kind === 'secretary';
+  const when = t => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date(t));
+  const text = items.map(x => when(x.time) + (secretary ? '\nהתקשר: ' + (phone || 'מספר חסוי') + '\nסיכום: ' : '\nשאלה: ') + x.question + (secretary ? '\nהשיחה:\n' : '\nתשובה: ') + x.answer).join('\n\n--------------------\n\n');
+  return mail({ subject: (secretary ? 'הודעה מהמזכיר: ' : 'קו AI: ') + items[0].question, text });
+}
+
+// ===== אנשי קשר למייל =====
+// CONTACTS בצורה: משה:moshe@example.com, אבא:aba@example.com
+const contacts = env('CONTACTS').split(/[,;\n]+/).map(x => { const i = x.indexOf(':'); return i > 0 ? { name: x.slice(0, i).trim(), email: x.slice(i + 1).trim() } : null; }).filter(x => x && x.name && /^\S+@\S+\.\S+$/.test(x.email));
+const findContact = name => { const n = sanitize(name); return contacts.find(c => sanitize(c.name) === n) || null; };
+
+// ===== זיכרון בין שיחות =====
+// 12 השאלות האחרונות של כל מספר, עד שבועיים, בקובץ בימות המשיח. MEMORY=off מכבה.
+const MEMORY_FILE = 'ivr2:/ai_memory.txt', memoryOn = env('MEMORY').toLowerCase() !== 'off';
+let memory = null, memoryQueue = Promise.resolve();
+async function loadMemory() {
+  if (memory || !memoryOn) return memory || {};
+  const j = await yemotApi('GetTextFile', { what: MEMORY_FILE });
+  const m = j.contents ? JSON.parse(j.contents) : {};
+  if (!memory) memory = m && typeof m === 'object' && !Array.isArray(m) ? m : {};
+  return memory;
+}
+const recall = async phone => { try { const old = Date.now() - 14 * 86400000; return ((await loadMemory())[phone] || []).filter(x => x.t > old); } catch (e) { console.error('[זיכרון] טעינה נכשלה:', e.message); return []; } };
+function remember(phone, items, clear = false) {
+  if (!memoryOn || !phone || (!items.length && !clear)) return memoryQueue;
+  memoryQueue = memoryQueue.then(async () => {
+    // אם הטעינה נכשלת לא שומרים, כדי לא לדרוס זיכרון קיים.
+    const m = await loadMemory();
+    m[phone] = [...(clear ? [] : m[phone] || []), ...items.map(x => ({ t: Date.parse(x.time), q: x.question.slice(0, 200), a: x.answer.slice(0, 300) }))].slice(-12);
+    const j = await yemotApi('UploadTextFile', { what: MEMORY_FILE, contents: JSON.stringify(m) });
+    if (j.responseStatus && j.responseStatus !== 'OK') throw new Error(j.message || j.responseStatus);
+  }).catch(e => console.error('[זיכרון] שמירה נכשלה:', e.message));
+  return memoryQueue;
+}
+
+// ===== הקלטת שיעור =====
+const LESSON_MAX_SEC = Math.round(Number(env('LESSON_MAX_MINUTES') || 120) * 60);
+const LESSON_CHUNK_SEC = 480;
+// חותך קובץ WAV לקטעים, כדי שגם שיעור ארוך יתומלל במלואו.
+function splitWav(buf, sec) {
+  let p = 12, fmt = null, data = null;
+  while (p + 8 <= buf.length) {
+    const id = buf.toString('latin1', p, p + 4), size = buf.readUInt32LE(p + 4);
+    if (id === 'fmt ') fmt = buf.subarray(p + 8, p + 8 + size);
+    if (id === 'data') { data = buf.subarray(p + 8, Math.min(buf.length, p + 8 + size)); break; }
+    p += 8 + size + (size % 2);
+  }
+  if (!fmt || !data) return { parts: [buf], seconds: 0 };
+  const rate = fmt.readUInt32LE(8), align = fmt.readUInt16LE(12) || 1, step = Math.max(align, Math.floor(rate * sec / align) * align), parts = [];
+  for (let o = 0; o < data.length; o += step) {
+    const d = data.subarray(o, o + step), h = Buffer.alloc(28 + fmt.length);
+    h.write('RIFF', 0, 'latin1'); h.writeUInt32LE(20 + fmt.length + d.length, 4); h.write('WAVEfmt ', 8, 'latin1'); h.writeUInt32LE(fmt.length, 16); fmt.copy(h, 20);
+    h.write('data', 20 + fmt.length, 'latin1'); h.writeUInt32LE(d.length, 24 + fmt.length);
+    parts.push(Buffer.concat([h, d]));
+  }
+  return { parts, seconds: data.length / rate };
+}
+let lessonQueue = Promise.resolve();
+const processLesson = (path, title, hungUp) => { lessonQueue = lessonQueue.then(() => doLesson(path, title, hungUp)).catch(e => console.error('[שיעור]', e.message)); };
+async function doLesson(path, title, hungUp) {
+  const name = title || 'שיעור ' + new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date());
+  let buf = null;
+  for (let i = 0; i < 8 && !buf; i++) {
+    await pause(i ? 15000 : 3000);
+    try { const b = await downloadRecording(path, 300000); if (b.subarray(0, 4).toString('latin1') === 'RIFF') buf = b; } catch (e) { console.error('[שיעור] הורדה:', e.message); }
+  }
+  if (!buf) { if (!hungUp) await mail({ subject: 'ההקלטה לא הורדה: ' + name, text: 'לא הצלחתי להוריד את ההקלטה. היא שמורה בימות המשיח, בקובץ:\n' + path }); return; }
+  const { parts, seconds } = splitWav(buf, LESSON_CHUNK_SEC);
+  buf = null;
+  if (seconds && seconds < 3) return;
+  const texts = [];
+  let failed = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const prompt = 'תמלל את ההקלטה מילה במילה, בשפה שבה מדברים, עם פיסוק וחלוקה לפסקאות. זהו קטע ' + (i + 1) + ' מתוך ' + parts.length + ' של שיעור. אל תסכם, אל תוסיף ואל תשלים מהראש. מה שלא נשמע ברור, סמן [לא ברור]. אם אין דיבור, החזר רק: [אין דיבור]. החזר את התמלול בלבד.' + (texts.length ? '\nסוף הקטע הקודם, להקשר בלבד: ' + texts.at(-1).slice(-300) : '');
+    let t = '';
+    for (let k = 0; k < 3 && !t; k++) {
+      if (k) await pause(65000);
+      try { t = await generate([audioPart(parts[i]), { text: prompt }], { useModels: transcribeModels, ms: 240000, hedge: 240000 }); } catch (e) { console.error('[שיעור] קטע ' + (i + 1) + ':', e.message); }
+    }
+    if (!t) failed++;
+    texts.push(t || '[קטע ' + (i + 1) + ' לא תומלל]');
+    parts[i] = null;
+  }
+  const full = texts.join('\n\n');
+  let summary = '';
+  if (failed < texts.length) try { summary = await generate([{ text: 'להלן תמלול של שיעור. כתוב סיכום מסודר בעברית: נושא השיעור, הנקודות העיקריות, מושגים והגדרות, ומשימות אם נאמרו. הסתמך על התמלול בלבד, ואל תוסיף מידע שלא נאמר. כתוב טקסט פשוט בלי Markdown.\n\n' + full }], { useModels: transcribeModels, ms: 120000, hedge: 120000 }); } catch (e) { console.error('[שיעור] סיכום:', e.message); }
+  const doc = name + (seconds ? '\nאורך: ' + Math.max(1, Math.round(seconds / 60)) + ' דקות' : '') + (failed ? '\nשים לב: ' + failed + ' קטעים לא תומללו. ההקלטה שמורה בימות המשיח: ' + path : '') + '\n\nסיכום\n' + (summary || 'לא נוצר סיכום.') + '\n\nתמלול מלא\n' + full;
+  await mail({ subject: 'תמלול: ' + name, text: doc, attachments: [{ filename: 'lesson.txt', content: Buffer.from('\ufeff' + doc, 'utf8').toString('base64') }] });
 }
 
 async function saveOut(kind, phone, items) {
@@ -238,17 +365,19 @@ async function saveOut(kind, phone, items) {
   }
 }
 
-async function downloadRecording(path) {
+async function downloadRecording(path, ms = requestTimeout) {
   const token = env('YEMOT_API_KEY');
   if (!token) throw new Error('YEMOT_API_KEY missing');
   const clean = String(path).startsWith('ivr2:') ? path : 'ivr2:' + path;
   const url = 'https://www.call2all.co.il/ym/api/DownloadFile?token=' + encodeURIComponent(token) + '&path=' + encodeURIComponent(clean);
-  const r = await timeout(fetch(url), requestTimeout, 'Yemot download');
-  if (!r.ok) throw new Error('DownloadFile HTTP ' + r.status);
-  return Buffer.from(await r.arrayBuffer());
+  return timeout((async () => {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('DownloadFile HTTP ' + r.status);
+    return Buffer.from(await r.arrayBuffer());
+  })(), ms, 'Yemot download');
 }
 
-async function processAudio(buf, history) {
+async function processAudio(buf, history, ctx = {}) {
   const hist = history.length ? '\nהיסטוריית השיחה:\n' + history.map((x, i) => 'סבב ' + (i + 1) + ': מתקשר: ' + x.user + ' | תשובה: ' + x.reply).join('\n') : '';
   const audio = { inlineData: { mimeType: env('YEMOT_AUDIO_MIME_TYPE') || 'audio/wav', data: buf.toString('base64') } };
   const tInfo = {}, aInfo = {};
@@ -273,21 +402,39 @@ async function processAudio(buf, history) {
 
   // בלי סינון נושאים: קריאה אחת, מהקלטה לתשובה.
   if (!blockedTopics) {
-    const base = INSTRUCTION + '\n\n' + nowText() + '\n' + STYLE + hist;
-    const prompt = base + '\nזוהי הקלטת שמע של שאלה בטלפון. ענה בשפה שבה המתקשר דיבר. ' + SPOKEN
-      + ' אם השאלה היא על מזג אוויר, אל תענה עליה, אלא מלא ב-weather את שם העיר באנגלית (אם לא נאמרה עיר: ' + defaultCity + ').'
-      + ' בתרגום, מלא ב-written את התרגום בכתב המקורי של השפה.'
-      + ' החזר JSON בלבד: {"transcript":"השאלה כפי שנשאלה, בניסוח ברור","reply":"תשובה להקראה","written":"","weather":""}';
+    const past = ctx.past?.length ? '\nשיחות קודמות של המתקשר. השתמש בהן רק אם הוא מתייחס אליהן:\n' + ctx.past.map(x => isoDay(new Date(x.t)) + ': שאל: ' + x.q + ' | נענה: ' + x.a).join('\n') : '';
+    const base = INSTRUCTION + '\n\n' + nowText() + '\n' + STYLE + past + hist;
+    const actions = [
+      '{"type":"weather","place":"שם העיר באנגלית"}: שאלה על מזג אוויר.',
+      '{"type":"zmanim","place":"שם העיר באנגלית","date":"YYYY-MM-DD"}: שאלה על שקיעה, זריחה, צאת הכוכבים, סוף זמן קריאת שמע או זמן אחר ביום. תאריך עברי ענה לבד לפי התאריך שלמעלה.',
+      '{"type":"currency","amount":50,"from":"USD","to":"ILS"}: המרת מטבע או שער. מידות, משקלים וחשבון חשב לבד.',
+      '{"type":"forget"}: המתקשר ביקש במפורש למחוק את הזיכרון של השיחות.',
+      ...(ctx.owner ? [
+        '{"type":"lesson","title":"שם השיעור אם נאמר"}: בקשה להקליט שיעור, הרצאה או שיחה ארוכה.',
+        '{"type":"note","title":"כותרת קצרה","text":"הטקסט המלא שהוכתב, מפוסק ובלי שינוי תוכן"}: בקשה לרשום, להכתיב או לשלוח לעצמו למייל.',
+        '{"type":"email","name":"שם הנמען","text":"ההודעה בגוף ראשון, כפי שהמתקשר ביקש, בלי להוסיף פרטים"}: בקשה לשלוח מייל או הודעה לאדם אחר. אנשי הקשר: ' + (contacts.map(c => c.name).join(', ') || 'אין עדיין') + '. בחר את השם מהרשימה בדיוק כפי שהוא כתוב, ואם אין התאמה כתוב את השם שנאמר.'
+      ] : [])
+    ];
+    const prompt = base + '\nזוהי הקלטת שמע של שאלה או בקשה בטלפון. ענה בשפה שבה המתקשר דיבר. ' + SPOKEN
+      + '\nברוב הפניות ענה ב-reply והשאר action ריק (null). רק אם הפנייה היא אחת מאלה, מלא action, ואל תענה עליה בעצמך:\n' + actions.join('\n')
+      + '\nאם לא נאמרה עיר: ' + defaultCity + '. בתרגום, מלא ב-written את התרגום בכתב המקורי של השפה.'
+      + ' החזר JSON בלבד: {"transcript":"הפנייה כפי שנאמרה, בניסוח ברור","reply":"תשובה להקראה","written":"","action":null}';
     const raw = await generate([audio, { text: prompt }], { library: true, info: aInfo });
     const x = parseJson(raw);
-    if (!x) return { transcript: 'הקלטת קול', reply: raw.replace(/^[\s\S]*"reply"\s*:\s*"/, '').replace(/"\s*,\s*"(written|weather)"[\s\S]*$/, ''), models: { answer: aInfo.model } };
-    const transcript = sanitize(x.transcript || 'הקלטה עובדה');
-    if (x.weather) {
-      const data = await getWeather(String(x.weather));
-      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + '\nנתוני התחזית:\n' + data + '\nענה רק על הימים שנשאלת עליהם ולפי הנתונים בלבד. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { info: aInfo });
-      return { transcript, reply, models: { answer: aInfo.model } };
+    if (!x) return { transcript: 'הקלטת קול', reply: raw.replace(/^[\s\S]*"reply"\s*:\s*"/, '').replace(/"\s*,\s*"(written|action)"[\s\S]*$/, ''), models: { answer: aInfo.model } };
+    const transcript = sanitize(x.transcript || 'הקלטה עובדה'), act = x.action && typeof x.action === 'object' ? x.action : {}, used = { answer: aInfo.model };
+    if (act.type === 'weather' || act.type === 'zmanim') {
+      const zm = act.type === 'zmanim';
+      const data = zm ? await getZmanim(String(act.place || ''), String(act.date || '')) : await getWeather(String(act.place || ''));
+      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + '\nהנתונים:\n' + data + '\nענה רק על מה שנשאלת ולפי הנתונים בלבד.' + (zm ? ' אמור שהזמן הוא לפי חישוב, ולמעשה יש לבדוק בלוח מוסמך. אל תפסוק הלכה.' : '') + ' ' + SPOKEN + ' החזר את התשובה בלבד.' }], { info: aInfo });
+      return { transcript, reply, models: used };
     }
-    return { transcript, reply: x.reply || '', written: String(x.written || '').trim(), models: { answer: aInfo.model } };
+    if (act.type === 'currency') {
+      const c = await convertCurrency(act.amount, act.from, act.to);
+      return { transcript, ...(typeof c === 'string' ? { reply: c } : c), models: used };
+    }
+    if (['lesson', 'note', 'email', 'forget'].includes(act.type) && (ctx.owner || act.type === 'forget')) return { transcript, reply: '', action: act, models: used };
+    return { transcript, reply: x.reply || '', written: String(x.written || '').trim(), models: used };
   }
 
   // עם סינון: קודם תמלול ובדיקת הנושא, ורק שאלה מותרת נשלחת לתשובה.
@@ -489,18 +636,50 @@ async function playMessages(call) {
 // שרת חינמי נרדם אחרי 15 דקות. פנייה עצמית כל 10 דקות שומרת שהמזכיר יענה מיד.
 if (secretaryOn && env('RENDER_EXTERNAL_URL')) setInterval(() => fetch(env('RENDER_EXTERNAL_URL') + '/health').catch(() => {}), 600000);
 
+// פעולות שדורשות המשך שיחה. מחזיר את מה שיוקרא למתקשר.
+async function runAction(call, act, phone) {
+  if (act.type === 'forget') { await remember(phone, [], true); return 'מחקתי את הזיכרון של השיחות הקודמות'; }
+  if (!resendKey || !emailTo.length) return 'המייל עדיין לא מוגדר בקו';
+  if (act.type === 'note') {
+    const text = String(act.text || '').trim();
+    if (!text) return 'לא שמעתי מה לרשום, נסה שוב';
+    return await mail({ subject: 'פתק מהקו: ' + (act.title || text), text }) ? 'רשמתי ושלחתי לך למייל' : 'לא הצלחתי לשלוח את הפתק, נסה שוב';
+  }
+  if (act.type === 'email') {
+    const c = findContact(act.name), text = String(act.text || '').trim();
+    if (!c) return 'השם ' + sanitize(act.name) + ' לא נמצא ברשימת אנשי הקשר, ולכן לא שלחתי';
+    if (!text) return 'לא שמעתי מה לכתוב, נסה שוב';
+    const key = await tapKey(call, 'ההודעה ל' + c.name + ', ' + text + ', לשליחה הקש אחת, לביטול הקש שתיים', ['1', '2'], 10);
+    if (key !== '1') return 'לא שלחתי את ההודעה';
+    return await mail({ to: [c.email], name: secretaryName || 'AI Line', subject: 'הודעה' + (secretaryName ? ' מ' + secretaryName : ''), text, replyTo: emailTo[0] }) ? 'ההודעה נשלחה ל' + c.name : 'השליחה נכשלה, נסה שוב';
+  }
+  // הקלטת שיעור: גם ניתוק באמצע שומר את מה שהוקלט.
+  const file = 'lesson_' + Date.now(), title = sanitize(act.title), path = '/' + (call.extension ? call.extension + '/' : '') + file + '.wav';
+  let record;
+  try {
+    record = await call.read([{ type: 'text', data: sanitize('מתחיל להקליט אחרי הצפצוף, הנח את הטלפון קרוב למרצה, לסיום הקש סולמית או נתק') }], 'record', { file_name: file, no_confirm_menu: true, save_on_hangup: true, min_length: 1, max_length: LESSON_MAX_SEC });
+  } catch (e) {
+    if (e instanceof HangupError) processLesson(path, title, true);
+    throw e;
+  }
+  if (!record || record === 'None') return 'לא הוקלט שיעור';
+  processLesson(String(record), title, false);
+  return 'ההקלטה נשמרה, התמלול והסיכום יגיעו למייל, בשיעור ארוך זה יכול לקחת זמן';
+}
+
 async function callHandler(call) {
   const id = String(call?.callId || call?.values?.ApiCallId || Date.now());
   const phone = String(call?.values?.ApiPhone || call?.req?.query?.ApiPhone || 'לא מזוהה');
-  if (allowedPhones.size && !allowedPhones.has(normPhone(phone))) {
+  const me = normPhone(phone), owner = allowedPhones.has(me);
+  if (allowedPhones.size && !owner && !familyPhones.has(me)) {
     if (secretaryOn) return secretaryHandler(call, phone);
     await call.id_list_message([{ type: 'text', data: sanitize(NOT_ALLOWED_REPLY) }], { prependToNextAction: true });
     return call.hangup();
   }
   activeCalls.set(id, { id, phone, status: 'פעילה', startedAt: new Date().toISOString() });
-  const history = [], toSave = [];
+  const history = [], toSave = [], pastLoading = recall(me);
   try {
-    if (secretaryOn) await playMessages(call);
+    if (secretaryOn && owner) await playMessages(call);
     let first = true;
     while (true) {
       const prompt = first ? 'שלום, שאל אחרי הצפצוף, ובסיום הקש סולמית' : 'אפשר לשאול עוד, ובסיום הקש סולמית';
@@ -511,18 +690,20 @@ async function callHandler(call) {
       try { buf = await downloadRecording(record); }
       catch (e) { console.error('[הקלטה] ההורדה נכשלה:', e.message); await call.id_list_message([{ type: 'text', data: 'תקלה בהורדת ההקלטה נסה שוב' }], { prependToNextAction: true }); continue; }
       if (!buf || buf.length < 500) { await call.id_list_message([{ type: 'text', data: 'לא שמעתי שאלה אנא נסה שוב' }], { prependToNextAction: true }); continue; }
-      let reply = '', transcript = '', used = {}, written = '', failed = false;
+      let reply = '', transcript = '', used = {}, written = '', failed = false, action = null;
       const t0 = Date.now();
-      try { const x = await processAudio(buf, history); reply = x.reply; transcript = x.transcript; used = x.models || {}; written = x.written || ''; }
+      try { const x = await processAudio(buf, history, { owner, past: await pastLoading }); reply = x.reply; action = x.action; transcript = x.transcript; used = x.models || {}; written = x.written || ''; }
       catch (e) { console.error(e); failed = true; reply = e.status === 408 ? 'מצטערים לקח יותר מדי זמן לענות נסה שוב' : e.status === 429 ? 'המכסה החינמית נגמרה כרגע, נסה שוב מאוחר יותר' : 'מצטער הייתה תקלה בעיבוד השאלה אפשר לנסות שוב'; }
+      if (action) reply = await runAction(call, action, me);
+      if (action?.type === 'forget') { history.length = 0; toSave.length = 0; (await pastLoading).length = 0; }
       const plain = reply;
       // מראי מקומות מוקראים באותיות (סימן תיו קוף סמך בית). SPELL_REFERENCES=off מכבה.
       if (env('SPELL_REFERENCES').toLowerCase() !== 'off') reply = spellReferences(reply);
       reply = sanitize(reply) || 'מצטער לא הצלחתי לנסח תשובה נסה שוב';
-      if (logCalls) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', sefaria: used.searches || [], transcript, reply }));
+      if (logCalls && (owner || !familyPhones.has(me))) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', sefaria: used.searches || [], transcript, reply }));
       if (!failed && !isRefusal(reply)) history.push({ user: transcript, reply });
-      if (!failed) toSave.push({ time: new Date().toISOString(), question: transcript, answer: plain + (written ? '\n' + written : '') });
-      conversations.push({ time: new Date().toISOString(), phone, callId: id, user: transcript, gemini: reply });
+      if (!failed && action?.type !== 'forget') toSave.push({ time: new Date().toISOString(), question: transcript, answer: plain + (written ? '\n' + written : '') });
+      if (owner || !familyPhones.has(me)) conversations.push({ time: new Date().toISOString(), phone, callId: id, user: transcript, gemini: reply });
       if (conversations.length > 1000) conversations.shift();
       // התשובה מושמעת, ואחריה אפשר להקיש 4 כדי לשמוע אותה שוב מילה במילה.
       await call.id_list_message([{ type: 'text', data: reply }], { prependToNextAction: true });
@@ -532,14 +713,14 @@ async function callHandler(call) {
         await call.id_list_message([{ type: 'text', data: reply }], { prependToNextAction: true });
       }
     }
-  } finally { activeCalls.delete(id); saveOut('ai', normPhone(phone), toSave); }
+  } finally { activeCalls.delete(id); remember(me, toSave); if (!familyPhones.has(me)) saveOut('ai', me, toSave); }
 }
 
 const router = YemotRouter({ printLog: true, defaults: { removeInvalidChars: true, id_list_message: { removeInvalidChars: true } }, uncaughtErrorHandler: e => console.error(e) });
 router.all('/yemot', callHandler);
 app.use('/', router);
 
-app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, models }));
+app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, contacts: contacts.length, family: familyPhones.size, version: 4, models }));
 app.post('/api/verify-auth', (req, res) => req.body?.password === dashboardPassword ? res.json({ ok: true }) : res.status(401).json({ ok: false }));
 app.get('/api/conversations', (req, res) => {
   if ((req.headers['x-dashboard-key'] || req.query.key) !== dashboardPassword) return res.status(401).json({ error: 'unauthorized' });
