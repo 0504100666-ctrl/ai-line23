@@ -192,10 +192,13 @@ const STYLE = [
 // SAVE_URL היא כתובת הסקריפט של Google Apps Script. ריק = כבוי.
 const saveUrl = env('SAVE_URL');
 // שליחת מייל ישירות מהשרת דרך Resend: RESEND_API_KEY ו-EMAIL_TO. חלופה ל-SAVE_URL.
-const resendKey = env('RESEND_API_KEY'), emailTo = env('EMAIL_TO');
+const resendKey = env('RESEND_API_KEY');
+// כמה כתובות, מופרדות בפסיק. יותר מכתובת אחת דורשת דומיין מאומת ב-Resend, ו-EMAIL_FROM מאותו דומיין.
+const emailTo = env('EMAIL_TO').split(/[\s,;]+/).filter(Boolean);
+const emailFrom = env('EMAIL_FROM') || 'onboarding@resend.dev';
 const htmlSafe = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
 async function sendEmail(kind, phone, items) {
-  if (!resendKey || !emailTo || !items.length) return;
+  if (!resendKey || !emailTo.length || !items.length) return;
   const secretary = kind === 'secretary';
   const when = t => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date(t));
   const text = items.map(x => when(x.time) + (secretary ? '\nהתקשר: ' + (phone || 'מספר חסוי') + '\nסיכום: ' : '\nשאלה: ') + x.question + (secretary ? '\nהשיחה:\n' : '\nתשובה: ') + x.answer).join('\n\n--------------------\n\n');
@@ -204,7 +207,7 @@ async function sendEmail(kind, phone, items) {
       method: 'POST',
       headers: { authorization: 'Bearer ' + resendKey, 'content-type': 'application/json' },
       body: JSON.stringify({
-        from: 'AI Line <onboarding@resend.dev>', to: [emailTo],
+        from: 'AI Line <' + emailFrom + '>', to: emailTo,
         subject: (secretary ? 'הודעה מהמזכיר: ' : 'קו AI: ') + items[0].question.replace(/\s+/g, ' ').slice(0, 60),
         text, html: '<div dir="rtl" style="font-family:Arial;font-size:16px;line-height:1.6;text-align:right">' + htmlSafe(text) + '</div>'
       })
@@ -536,7 +539,7 @@ const router = YemotRouter({ printLog: true, defaults: { removeInvalidChars: tru
 router.all('/yemot', callHandler);
 app.use('/', router);
 
-app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: Boolean(resendKey && emailTo), models }));
+app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, models }));
 app.post('/api/verify-auth', (req, res) => req.body?.password === dashboardPassword ? res.json({ ok: true }) : res.status(401).json({ ok: false }));
 app.get('/api/conversations', (req, res) => {
   if ((req.headers['x-dashboard-key'] || req.query.key) !== dashboardPassword) return res.status(401).json({ error: 'unauthorized' });
