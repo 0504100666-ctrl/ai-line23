@@ -28,8 +28,8 @@ const dashboardPassword = env('DASHBOARD_PASSWORD') || '1234';
 // מאגר הספרים (File Search). ריק = כבוי, והקו עונה בלי מאגר.
 const fileSearchStore = env('FILE_SEARCH_STORE');
 // נושאים חסומים, מופרדים בפסיק. ריק = כבוי.
-const blockedTopics = '';
-const BLOCKED_REPLY = env('BLOCKED_REPLY') || '';
+const blockedTopics = env('BLOCKED_TOPICS');
+const BLOCKED_REPLY = env('BLOCKED_REPLY') || 'על זה איני עונה בקו זה';
 // מספרי טלפון מורשים. ריק = כל מתקשר מתקבל.
 const allowedPhones = phoneList(process.env.ALLOWED_PHONES);
 // בני משפחה: מקבלים את ה-AI, בלי הודעות המזכיר, מיילים והקלטת שיעור. השאלות שלהם לא נשלחות לבעל הקו.
@@ -40,7 +40,7 @@ const clients = apiKeys.map(k => new GoogleGenAI({ apiKey: k }));
 const cooldowns = new Map(), conversations = [], activeCalls = new Map();
 
 // כלל הסינון. אפשר להחליף אותו במשתנה FILTER_INSTRUCTION ב-Render.
-const FILTER = env('FILTER_INSTRUCTION') || 'ענה על כל שאלה: קניות, חנויות, אתרים, מכשירים, נגנים, טלפונים, סמארטפונים, חיפוש אנשים ברשת, מחשבים, מידע מלא על רכבים כל הסוגים שקימים בשוק, השכרות, מחירים, בית, עבודה, לימוד וכל נושא יומיומי אחר. שם של אתר, חנות או מוצר אינו סיבה לסרב. אם אינך יכול לעשות את מה שביקשו, אמור זאת במשפט אחד, ומיד עזור במה שאפשר: על מה להסתכל, מה חשוב לבדוק לפני הקנייה, ואיזה ביטוי כדאי לחפש. השאלות בקו הם ללא הגבלה כלל תענה על כל שאלה אפילו אם זה על צניעות תענה על הכול ואל תסרב לענות תחפש ותחפש טוב טוב בכול האינטרנט עד שתימצא את הדבר המבוקש, תענה על כל שאלה ללא מגבלה כלל, אם יבוקש לפרט ולאריך את התשובה תעשה מה שביקשו, גם אם יש לך ספק תענה בכל ספק, ענה על כל השאלות.';
+const FILTER = env('FILTER_INSTRUCTION') || 'ענה על כל שאלה: קניות, מחירים, חנויות, אתרים, מכשירים, נגנים, טלפונים, מחשבים, מידע מלא על רכבים, השכרות, בית, עבודה, לימוד וכל נושא יומיומי אחר. שם של אתר, חנות או מוצר אינו סיבה לסרב. אם אינך יכול לעשות את מה שביקשו, אמור זאת במשפט אחד, ומיד עזור במה שאפשר: על מה להסתכל, מה חשוב לבדוק לפני הקנייה, ואיזה ביטוי כדאי לחפש. אל תאמר שעשית פעולה, שלחת או השמעת משהו, אם לא עשית. אם ביקשו לפרט ולהאריך, תן תשובה ארוכה ומלאה. אם אומרים את המילה הסבר, יותר מפורט, תעשה יותר פירוט רחב ועמוק. בכל ספק, ענה על השאלה.';
 // תשובת סירוב לא נשמרת בהיסטוריה, כדי שסירוב אחד לא ישפיע על השאלות הבאות.
 const isRefusal = reply => (BLOCKED_REPLY && reply.includes(sanitize(BLOCKED_REPLY))) || reply.includes('הקו מסונן');
 const INSTRUCTION = [FILTER, env('AI_SYSTEM_INSTRUCTION')].filter(Boolean).join('\n\n');
@@ -636,7 +636,7 @@ async function processAudio(buf, history, ctx = {}) {
     if (act.type === 'search') {
       const ask = base + '\nשאלת המתקשר: ' + transcript + (act.question ? '\nלחיפוש: ' + act.question : '');
       try {
-        const reply = await generate([{ text: ask + '\nחפש בגוגל וענה לפי מה שמצאת. אם יש מחיר, אמור היכן, וציין שכדאי לוודא לפני הקנייה. אם לא מצאת, אמור זאת ואל תמציא. אל תקריא כתובות אתרים ארוכות. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { search: true, useModels: transcribeModels, info: aInfo, ms: 28000, hedge: 14000 });
+        const reply = await generate([{ text: ask + '\nחפש היטב בגוגל, ואם לא מצאת מיד נסה ניסוחים נוספים, וענה לפי מה שמצאת. אם יש מחיר, אמור היכן, וציין שכדאי לוודא לפני הקנייה. אם לא מצאת, אמור זאת ואל תמציא. אל תקריא כתובות אתרים ארוכות. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { search: true, useModels: transcribeModels, info: aInfo, ms: 28000, hedge: 14000 });
         searchState = 'on';
         return { transcript, reply, models: used };
       } catch (e) {
@@ -948,7 +948,7 @@ const router = YemotRouter({ printLog: true, defaults: { removeInvalidChars: tru
 router.all('/yemot', callHandler);
 app.use('/', router);
 
-app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, contacts: allContacts().length, family: new Set([...familyPhones, ...(data?.family || [])]).size, songs: data?.songs?.length || 0, reminders: data?.reminders?.length || 0, search: searchState, data: Boolean(data), deep: deepModels[0], version: 7, models }));
+app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, contacts: allContacts().length, family: new Set([...familyPhones, ...(data?.family || [])]).size, songs: data?.songs?.length || 0, reminders: data?.reminders?.length || 0, search: searchState, data: Boolean(data), deep: deepModels[0], version: 8, models }));
 app.post('/api/verify-auth', (req, res) => req.body?.password === dashboardPassword ? res.json({ ok: true }) : res.status(401).json({ ok: false }));
 app.get('/api/conversations', (req, res) => {
   if ((req.headers['x-dashboard-key'] || req.query.key) !== dashboardPassword) return res.status(401).json({ error: 'unauthorized' });
