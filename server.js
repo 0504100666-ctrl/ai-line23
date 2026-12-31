@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import express from 'express';
 import { YemotRouter, ExitError, HangupError } from 'yemot-router2';
 import { GoogleGenAI } from '@google/genai';
@@ -22,7 +23,7 @@ const searchEnabled = env('GOOGLE_SEARCH').toLowerCase() !== 'off';
 // תקרת חיפושים לחודש, מתחת ל-5,000 שכלולים במחיר, כדי שלא יהיה חיוב נוסף.
 const SEARCH_LIMIT = Number(env('SEARCH_LIMIT') || 4500);
 let searchOffUntil = 0, searchState = 'untested';
-const searchOk = () => searchEnabled && Date.now() > searchOffUntil && searchCount() < SEARCH_LIMIT;
+const searchOk = () => searchEnabled && paidClients.length > 0 && Date.now() > searchOffUntil && searchCount() < SEARCH_LIMIT;
 const dashboardPassword = env('DASHBOARD_PASSWORD') || '1234';
 
 // מאגר הספרים (File Search). ריק = כבוי, והקו עונה בלי מאגר.
@@ -32,15 +33,36 @@ const blockedTopics = env('BLOCKED_TOPICS');
 const BLOCKED_REPLY = env('BLOCKED_REPLY') || 'על זה איני עונה בקו זה';
 // מספרי טלפון מורשים. ריק = כל מתקשר מתקבל.
 const allowedPhones = phoneList(process.env.ALLOWED_PHONES);
-// בני משפחה: מקבלים את ה-AI, בלי הודעות המזכיר, מיילים והקלטת שיעור. השאלות שלהם לא נשלחות לבעל הקו.
-const familyPhones = phoneList(process.env.FAMILY_PHONES);
-const NOT_ALLOWED_REPLY = env('NOT_ALLOWED_REPLY') || 'קו זה פתוח למשתמשים רשומים בלבד';
+const NOT_ALLOWED_REPLY = env('NOT_ALLOWED_REPLY') || 'זה קו פרטי ולא ציבורי, אנא פנו למנהל המערכת';
 
 const clients = apiKeys.map(k => new GoogleGenAI({ apiKey: k }));
+// המפתח בתשלום: משמש רק בשיחות של בעל הקו (ALLOWED_PHONES). כל שאר המתקשרים והמזכיר עובדים עם המפתח החינמי.
+const paidClients = env('GEMINI_PAID_KEYS').split(',').map(x => x.trim()).filter(Boolean).map(k => new GoogleGenAI({ apiKey: k }));
+const tier = new AsyncLocalStorage();
+const isPaid = () => tier.getStore() === 'paid';
+// מתקשרים אחרים: כמה שאלות ביום לכל מספר, וביום לכולם יחד. הקו סגור למי שאינו ברשימה, אלא אם GUEST_AI=on.
+const guestAi = env('GUEST_AI').toLowerCase() === 'on';
+const GUEST_DAY = Number(env('GUEST_PER_DAY') || 15), GUEST_TOTAL = Number(env('GUEST_TOTAL') || 200);
+const GUEST_GREETING = env('GUEST_GREETING') || 'הגעתם לקו בינה מלאכותית הפועלת על ידי AI, אנא הקליטו את שאלתכם, ובסיום הקישו סולמית';
+// שיחות פעילות של בעל הקו. כשהוא על הקו, שיחות אורחים מסתיימות בצעד הבא שלהן. אחרי חצי שעה בלי פעילות הרישום פג.
+const ownerCalls = new Map();
+const ownerOnLine = () => [...ownerCalls.values()].some(t => Date.now() - t < 1800000);
+const guestCount = { day: '', all: 0, phones: new Map() };
+// מספרים מורשים: עד 50 שאלות ביום ותשובות מלאות, אבל עדיין במפתח החינמי ובלי חיפוש. הרשימה נשמרת בדף הניהול, לא בקוד, כי הקוד ב-GitHub גלוי.
+const VIP_DAY = Number(env('VIP_PER_DAY') || 50), envVip = phoneList(process.env.VIP_PHONES);
+const isVip = phone => envVip.has(phone) || Boolean(data?.vip?.includes(phone));
+const nameOf = phone => (data?.names?.[phone] || phone || 'מספר חסוי');
+function guestLeft(phone, vip) {
+  const today = isoDay(new Date());
+  if (guestCount.day !== today) { guestCount.day = today; guestCount.all = 0; guestCount.phones.clear(); }
+  if (vip) return VIP_DAY - (guestCount.phones.get(phone) || 0);
+  return Math.min(GUEST_DAY - (guestCount.phones.get(phone) || 0), GUEST_TOTAL - guestCount.all);
+}
+const GUEST_RULES = 'המתקשר הוא אורח, ולכן השירות מוגבל: ענה בקצרה, עד שני משפטים, רק על שאלות כלליות פשוטות, מזג אוויר, זמני היום, מטבע ותרגום קצר. על בקשה לתוכן ארוך, לכתיבה, או לייעוץ אישי אמור שהשירות לאורחים מוגבל. אל תמסור שום מידע על בעל הקו. ענה בלשון נקייה וצנועה בלבד.';
 const cooldowns = new Map(), conversations = [], activeCalls = new Map();
 
 // כלל הסינון. אפשר להחליף אותו במשתנה FILTER_INSTRUCTION ב-Render.
-const FILTER = env('FILTER_INSTRUCTION') || 'ענה על כל שאלה: קניות, מחירים, חנויות, אתרים, מכשירים, נגנים, טלפונים, מחשבים, מידע מלא על רכבים, השכרות, בית, עבודה, לימוד וכל נושא יומיומי אחר. שם של אתר, חנות או מוצר אינו סיבה לסרב. אם אינך יכול לעשות את מה שביקשו, אמור זאת במשפט אחד, ומיד עזור במה שאפשר: על מה להסתכל, מה חשוב לבדוק לפני הקנייה, ואיזה ביטוי כדאי לחפש. אל תאמר שעשית פעולה, שלחת או השמעת משהו, אם לא עשית. אם ביקשו לפרט ולהאריך, תן תשובה ארוכה ומלאה. אם אומרים את המילה הסבר, יותר מפורט, תעשה יותר פירוט רחב ועמוק. בכל ספק, ענה על השאלה.';
+const FILTER = env('FILTER_INSTRUCTION') || 'ענה על כל שאלה: קניות, מחירים, חנויות, אתרים, מכשירים, נגנים, טלפונים, מחשבים, מידע מלא על רכבים, השכרות, בית, עבודה, לימוד וכל נושא יומיומי אחר. שם של אתר, חנות או מוצר אינו סיבה לסרב. אם אינך יכול לעשות את מה שביקשו, אמור זאת במשפט אחד, ומיד עזור במה שאפשר: על מה להסתכל, מה חשוב לבדוק לפני הקנייה, ואיזה ביטוי כדאי לחפש. אל תאמר שעשית פעולה, שלחת או השמעת משהו, אם לא עשית. אם ביקשו לפרט ולהאריך, תן תשובה ארוכה ומלאה. כשאומרים "הסבר" או "יותר מפורט", תן הסבר רחב ועמוק. בכל ספק, ענה על השאלה.';
 // תשובת סירוב לא נשמרת בהיסטוריה, כדי שסירוב אחד לא ישפיע על השאלות הבאות.
 const isRefusal = reply => (BLOCKED_REPLY && reply.includes(sanitize(BLOCKED_REPLY))) || reply.includes('הקו מסונן');
 const INSTRUCTION = [FILTER, env('AI_SYSTEM_INSTRUCTION')].filter(Boolean).join('\n\n');
@@ -50,6 +72,14 @@ const separateTranscribe = env('TRANSCRIBE_SEPARATELY').toLowerCase() === 'on';
 const transcribeModels = [...models.filter(m => !/lite/i.test(m)), ...models.filter(m => /lite/i.test(m))];
 // לשאלות קשות: קודם המודל החזק ביותר (רק במפתח בתשלום), ואם הוא לא זמין, המודל החכם הבא.
 const deepModels = [...new Set([...(env('DEEP_MODELS') || 'gemini-4-argon').split(',').map(x => x.trim()).filter(Boolean), ...transcribeModels])];
+// מילות הפעלה למודל החזק (רק לבעל הקו). אמירת אחת מהן בשיחה מעבירה מיד ל-Argon עם תשובה מפורטת.
+const DEEP_WORDS = (env('DEEP_WORDS') || 'מפורט,תחשוב טוב,הכי חזק,במפורט,מפורט מאוד').split(/[,;]+/).map(x => sanitize(x.trim())).filter(Boolean);
+const hasDeepWord = t => { const c = sanitize(t); return DEEP_WORDS.some(w => c.includes(w)); };
+// מילות הפעלה למודל הקל והמהיר, עם תשובה קצרה.
+const FAST_WORDS = (env('FAST_WORDS') || 'בקצרה,קצר,קצר מאוד,במהירות').split(/[,;]+/).map(x => sanitize(x.trim())).filter(Boolean);
+const hasFastWord = t => { const c = sanitize(t); return FAST_WORDS.some(w => c.includes(w)); };
+// מודלים קלים בלבד, לתשובה מהירה.
+const liteModels = models.filter(m => /lite/i.test(m)).length ? models.filter(m => /lite/i.test(m)) : models;
 const TRANSCRIBE_PROMPT = 'זוהי הקלטת שמע של שאלה בשיחת טלפון. תמלל אותה במדויק, מילה במילה, בשפה שבה המתקשר דיבר. אל תענה על השאלה ואל תוסיף דבר. החזר את התמלול בלבד.';
 // רישום כל שאלה ותשובה ביומן של Render. LOG_CALLS=off מכבה.
 const logCalls = env('LOG_CALLS').toLowerCase() !== 'off';
@@ -135,18 +165,23 @@ async function askClaude(transcript, history, info = {}) {
 
 // שולח בקשה ל-Gemini. כשמודל נכשל עוברים מיד לבא, וכשהוא מתעכב הבא מצטרף במקביל.
 async function generate(contents, { library = false, search = false, useModels = models, info = {}, ms = perModelTimeout, hedge = hedgeMs } = {}) {
-  if (!clients.length) throw Object.assign(new Error('Gemini is not configured'), { status: 400 });
+  // לבעל הקו: קודם המפתח בתשלום, ואם הוא לא זמין, החינמי. לכל השאר: רק החינמי. חיפוש: רק בתשלום.
+  // חיפוש משתמש תמיד במפתח בתשלום. תשובה רגילה: בתשלום לבעל הקו, אחרת בחינמי.
+  const pool = search
+    ? (paidClients.length ? [paidClients.map((c, i) => ({ c, id: 'paid' + i }))] : [])
+    : [...(isPaid() ? [paidClients.map((c, i) => ({ c, id: 'paid' + i }))] : []), clients.map((c, i) => ({ c, id: String(i) }))];
+  if (!pool.flat().length) throw Object.assign(new Error('Gemini is not configured'), { status: 400 });
   const queue = [];
-  for (const model of useModels) for (let ki = 0; ki < clients.length; ki++) if ((cooldowns.get(model + ':' + ki) || 0) <= Date.now()) queue.push({ model, ki });
+  for (const group of pool) for (const model of useModels) for (const { c, id } of group) if ((cooldowns.get(model + ':' + id) || 0) <= Date.now()) queue.push({ model, c, id });
   // כל המודלים בהמתנה בגלל מכסה.
   if (!queue.length) throw Object.assign(new Error('All Gemini models are out of quota'), { status: 429 });
-  const attempt = async ({ model, ki }) => {
-    const key = model + ':' + ki;
+  const attempt = async ({ model, c, id }) => {
+    const key = model + ':' + id;
     const config = search ? { tools: [{ googleSearch: {} }] } : library && fileSearchStore ? { tools: [{ fileSearch: { fileSearchStoreNames: [fileSearchStore] } }] } : {};
     if (/^gemini-3/.test(model) && !/lite/.test(model)) config.thinkingConfig = { thinkingLevel };
     if (/^gemini-4/.test(model)) config.thinkingConfig = { thinkingLevel: env('DEEP_THINKING') || 'medium' };
     try {
-      const r = await timeout(clients[ki].models.generateContent({ model, contents, config }), ms, key);
+      const r = await timeout(c.models.generateContent({ model, contents, config }), ms, key);
       const text = (r.text || '').trim();
       if (search) countSearch(r.candidates?.[0]?.groundingMetadata?.webSearchQueries?.length || 0);
       if (!text) throw new Error('Empty answer from ' + key);
@@ -156,7 +191,7 @@ async function generate(contents, { library = false, search = false, useModels =
       const m = String(e.message);
       // מכסה יומית: המתנה ארוכה. מכסה לדקה: המתנה קצרה.
       // בחיפוש לא חוסמים את המודל עצמו, כי ייתכן שרק החיפוש סגור במפתח הזה.
-      if (!search && (String(e.status || m).includes('429') || /quota/i.test(m))) cooldowns.set(key, Date.now() + (/per ?day/i.test(m) ? cooldownMs : 60000));
+      if (!search && (/429|402/.test(String(e.status || m)) || /quota/i.test(m))) cooldowns.set(key, Date.now() + (/per ?day/i.test(m) || String(e.status) === '402' ? cooldownMs : 60000));
       console.error('[Gemini] ' + key + ': ' + m.slice(0, 200));
       throw e;
     }
@@ -227,10 +262,11 @@ async function convertCurrency(amount, from, to) {
   } catch (e) { console.error('[מטבע]', e.message); return 'שערי המטבע אינם זמינים כרגע'; }
 }
 const WEATHER_TOOL = { name: 'weather', description: 'תחזית מזג אוויר ל-10 ימים, כולל היום.', input_schema: { type: 'object', properties: { place: { type: 'string', description: 'שם העיר באנגלית' } }, required: ['place'] } };
-const style = () => [
-  'סגנון: פתח ישר בתשובה, בלי הקדמות ובלי לחזור על השאלה. עברית תקינה, טבעית וברורה, במשפטים קצרים. בדרך כלל שניים עד ארבעה משפטים. פרט יותר רק כשמבקשים פירוט, הסבר או רשימה.',
+const style = (canSearch = false) => [
+  'סגנון: פתח ישר בתשובה, בלי הקדמות ובלי לחזור על השאלה. עברית תקינה, טבעית וברורה, במשפטים קצרים.',
+  'אורך התשובה נקבע לפי השאלה. שאלה פשוטה, שהתשובה עליה היא שם, מספר, תאריך או עובדה אחת: ענה במשפט שלם אחד, בערך 8 עד 12 מילים, עם התשובה עצמה בלבד ובלי תוספות. שאלה שצריך להסביר בה, או כשמבקשים הסבר, פירוט, רשימה או הדרכה: הסבר לאורך ובפירוט, צעד אחרי צעד, כמה שצריך ובלי הגבלת מילים. אל תקצר הסבר, ואל תאריך תשובה פשוטה.',
   'אם ההקלטה לא ברורה, הבן את הכוונה לפי ההקשר. אם עדיין אי אפשר לדעת, שאל שאלת הבהרה קצרה אחת. דיוק קודם לכול: אמור רק מה שאתה יודע, ואל תנחש שמות, תאריכים, מספרים, מחירים או מקורות. אם אינך בטוח, אמור זאת בפשטות.',
-  searchOk() ? '' : 'אין לך גישה לאינטרנט. אם השאלה דורשת מידע עדכני, כמו מחיר או מלאי, אמור בקצרה שאינך יכול לבדוק זאת כרגע, ותן את המידע הכללי שיש לך. אל תמציא מחירים.',
+  canSearch ? '' : 'אין לך גישה לאינטרנט. אם השאלה דורשת מידע עדכני, כמו מחיר או מלאי, אמור בקצרה שאינך יכול לבדוק זאת כרגע, ותן את המידע הכללי שיש לך. אל תמציא מחירים.',
   'זו שיחה מתמשכת: זכור מה נאמר בה, והבן שאלות המשך כמו "ומה עם מחר" או "תסביר יותר" לפי מה שנאמר קודם.',
   'תרגום: ענה מיד במילה או במשפט המתורגמים, בלי הסברים. אם למילה יש כמה משמעויות, תן את המשמעות הנפוצה וציין אחרת אם היא חשובה. יידיש נכתבת בכתיב היידי המקובל. כשמבקשים לתרגם, או איך אומרים משהו בשפה אחרת, אמור את התרגום באותיות עבריות כפי שהוא נהגה, כדי שאפשר יהיה להקריא אותו בטלפון.'
 ].filter(Boolean).join('\n');
@@ -273,7 +309,6 @@ async function sendEmail(kind, phone, items) {
 // CONTACTS בצורה: משה:moshe@example.com, אבא:aba@example.com
 const envContacts = env('CONTACTS').split(/[,;\n]+/).map(x => { const i = x.indexOf(':'); return i > 0 ? { name: x.slice(0, i).trim(), email: x.slice(i + 1).trim() } : null; }).filter(x => x && x.name && /^\S+@\S+\.\S+$/.test(x.email));
 const allContacts = () => [...envContacts, ...(data?.contacts || [])];
-const isFamily = phone => familyPhones.has(phone) || Boolean(data?.family?.includes(phone));
 const findContact = name => { const n = sanitize(name); return allContacts().find(c => sanitize(c.name) === n) || null; };
 
 // ===== זיכרון בין שיחות =====
@@ -303,7 +338,7 @@ function remember(phone, items, clear = false) {
 // ===== תזכורות, רשימות, ספר טלפונים, הוצאות ושירים =====
 // הכול נשמר בקובץ אחד בימות המשיח, כי הזיכרון של השרת נמחק בכל הפעלה מחדש.
 const DATA_FILE = 'ivr2:/ai_data.txt';
-const DATA_EMPTY = { reminders: [], lists: {}, phones: [], expenses: [], journal: [], lessons: [], songs: [], contacts: [], family: [] };
+const DATA_EMPTY = { reminders: [], lists: {}, phones: [], expenses: [], journal: [], lessons: [], songs: [], contacts: [], vip: [], vipMail: {}, names: {}, users: {} };
 let data = null, dataLoading = null, dataQueue = Promise.resolve(), searchExtra = 0;
 function loadData() {
   if (data) return Promise.resolve(data);
@@ -359,78 +394,86 @@ function reportText(d, m) {
   if (!e.length && !j.length) return '';
   return 'סיכום ' + monthName(m) + '\n\nהוצאות\n' + (e.map(x => day(x.t) + ': ' + x.what + ', ' + x.amount + ' ש"ח').join('\n') || 'אין') + '\nסך הכול: ' + total(e) + ' ש"ח\n\nיומן עבודה\n' + (j.map(x => day(x.t) + ': ' + x.text).join('\n') || 'אין');
 }
+// לכל מספר מורשה יש אזור אישי משלו. who ריק = בעל הקו.
+const BOX = { reminders: [], lists: {}, phones: [], expenses: [], journal: [], lessons: [] };
+const box = (d, who) => who ? d?.users?.[who] || structuredClone(BOX) : d;
+const updateBox = (who, change) => updateData(d => { if (who) d.users[who] ||= structuredClone(BOX); return change(box(d, who)); });
+const mailOf = who => !who ? emailTo : data?.vipMail?.[who] ? [data.vipMail[who]] : [];
+const NO_MAIL = 'לא רשום מייל עבור המספר שלך, אפשר לבקש ממנהל המערכת להוסיף אותו';
 const SHARED_ACTIONS = ['forget', 'play'];
 const OWNER_ACTIONS = ['lesson', 'note', 'email', 'reminder_add', 'reminder_list', 'reminder_delete', 'list_add', 'list_remove', 'list_read', 'list_clear', 'phone_add', 'phone_find', 'phone_delete', 'expense', 'journal', 'report', 'quiz', 'quiz_stop'];
-const songsFor = owner => (data?.songs || []).filter(x => owner || !x.lesson);
-const dataActions = () => [
+// הקלטת שיעור מופיעה רק אצל מי שהקליט אותה.
+const songsFor = who => (data?.songs || []).filter(x => !x.lesson || (x.by || '') === who);
+const dataActions = b => [
   '{"type":"reminder_add","at":"YYYY-MM-DDTHH:MM","text":"מה להזכיר"}: בקשה להזכיר בזמן מסוים. חשב את התאריך לפי הזמן שלמעלה. אם לא נאמרה שעה, כתוב 08:00.',
   '{"type":"reminder_list"}: שאלה אילו תזכורות יש. {"type":"reminder_delete","text":"מה למחוק"}: ביטול תזכורת.',
-  '{"type":"list_add","list":"קניות","items":["חלב"]}: הוספה לרשימה. {"type":"list_remove","list":"קניות","items":["חלב"]}: הסרה מרשימה. {"type":"list_read","list":"קניות"}: מה יש ברשימה. {"type":"list_clear","list":"קניות"}: מחיקת כל הרשימה. הרשימות הקיימות: ' + (Object.keys(data?.lists || {}).join(', ') || 'אין') + '.',
-  '{"type":"phone_add","name":"שם","phone":"ספרות"}: שמירת מספר טלפון. {"type":"phone_find","name":"שם"}: מה המספר של מישהו ששמור. {"type":"phone_delete","name":"שם"}: מחיקת מספר. השמות השמורים: ' + ((data?.phones || []).map(x => x.name).slice(0, 150).join(', ') || 'אין') + '.',
+  '{"type":"list_add","list":"קניות","items":["חלב"]}: הוספה לרשימה. {"type":"list_remove","list":"קניות","items":["חלב"]}: הסרה מרשימה. {"type":"list_read","list":"קניות"}: מה יש ברשימה. {"type":"list_clear","list":"קניות"}: מחיקת כל הרשימה. הרשימות הקיימות: ' + (Object.keys(b.lists || {}).join(', ') || 'אין') + '.',
+  '{"type":"phone_add","name":"שם","phone":"ספרות"}: שמירת מספר טלפון. {"type":"phone_find","name":"שם"}: מה המספר של מישהו ששמור. {"type":"phone_delete","name":"שם"}: מחיקת מספר. השמות השמורים: ' + ((b.phones || []).map(x => x.name).slice(0, 150).join(', ') || 'אין') + '.',
   '{"type":"expense","amount":200,"what":"כבלים"}: דיווח שהמתקשר שילם או קנה, בשקלים. {"type":"journal","text":"מה נעשה"}: רישום ביומן העבודה. {"type":"report","month":"YYYY-MM","what":"נושא מסוים, או ריק"}: כמה הוצאתי, או סיכום החודש.',
-  '{"type":"quiz","title":"שם השיעור"}: בקשה לחזור על שיעור שהוקלט או להיבחן עליו. {"type":"quiz_stop"}: סיום החזרה. השיעורים: ' + ((data?.lessons || []).map(x => x.title).join(', ') || 'אין') + '.'
+  '{"type":"quiz","title":"שם השיעור"}: בקשה לחזור על שיעור שהוקלט או להיבחן עליו. {"type":"quiz_stop"}: סיום החזרה. השיעורים: ' + ((b.lessons || []).map(x => x.title).join(', ') || 'אין') + '.'
 ];
 async function runData(act, state) {
   const text = String(act.text || '').trim().slice(0, 500), name = String(act.name || '').trim().slice(0, 60);
   const listName = String(act.list || 'קניות').trim().slice(0, 40), items = (Array.isArray(act.items) ? act.items : [act.items]).map(x => String(x || '').trim().slice(0, 100)).filter(Boolean);
-  const d = await loadData(), now = Date.now(), listKey = Object.keys(d.lists).find(k => sanitize(k) === sanitize(listName)) || Object.keys(d.lists).find(k => alike(k, listName));
+  const who = state.who, d = box(await loadData(), who), now = Date.now(), listKey = Object.keys(d.lists).find(k => sanitize(k) === sanitize(listName)) || Object.keys(d.lists).find(k => alike(k, listName));
   switch (act.type) {
     case 'reminder_add': {
       const at = israelTime(act.at);
+      if (!mailOf(who).length) return NO_MAIL;
       if (!text || !at) return 'לא הבנתי מתי להזכיר, אמור שוב את היום והשעה';
       if (at < now - 60000) return 'השעה הזאת כבר עברה, אמור שוב מתי להזכיר';
       if (d.reminders.length >= 100) return 'יש כבר מאה תזכורות, מחק קודם אחת';
-      await updateData(x => { x.reminders.push({ at, text }); x.reminders.sort((a, b) => a.at - b.at); });
+      await updateBox(who, x => { x.reminders.push({ at, text }); x.reminders.sort((a, b) => a.at - b.at); });
       return 'אזכיר לך במייל ' + spokenTime(new Date(at).toISOString()) + ', ' + text;
     }
     case 'reminder_list': return d.reminders.length ? (d.reminders.length === 1 ? 'יש לך תזכורת אחת, ' : 'יש לך ' + d.reminders.length + ' תזכורות, ') + d.reminders.slice(0, 10).map(x => spokenTime(new Date(x.at).toISOString()) + ', ' + x.text).join(', ') : 'אין לך תזכורות';
     case 'reminder_delete': {
       const m = pick(d.reminders, text, 'text');
       if (!m) return 'לא מצאתי תזכורת כזאת';
-      await updateData(x => { x.reminders = x.reminders.filter(y => y.at !== m.at || y.text !== m.text); });
+      await updateBox(who, x => { x.reminders = x.reminders.filter(y => y.at !== m.at || y.text !== m.text); });
       return 'ביטלתי את התזכורת, ' + m.text;
     }
     case 'list_add': {
       if (!items.length) return 'לא שמעתי מה להוסיף, נסה שוב';
       const k = listKey || listName;
-      await updateData(x => { x.lists[k] = [...new Set([...(x.lists[k] || []), ...items])].slice(-100); });
+      await updateBox(who, x => { x.lists[k] = [...new Set([...(x.lists[k] || []), ...items])].slice(-100); });
       return 'הוספתי לרשימת ' + k + ', ' + items.join(', ');
     }
     case 'list_read': return listKey && d.lists[listKey].length ? 'ברשימת ' + listKey + ' יש ' + d.lists[listKey].length + ' פריטים, ' + d.lists[listKey].join(', ') : 'הרשימה ריקה';
     case 'list_remove': {
       const gone = listKey ? d.lists[listKey].filter(x => items.some(i => alike(x, i))) : [];
       if (!gone.length) return 'לא מצאתי את זה ברשימה';
-      await updateData(x => { x.lists[listKey] = x.lists[listKey].filter(y => !gone.includes(y)); if (!x.lists[listKey].length) delete x.lists[listKey]; });
+      await updateBox(who, x => { x.lists[listKey] = x.lists[listKey].filter(y => !gone.includes(y)); if (!x.lists[listKey].length) delete x.lists[listKey]; });
       return 'הורדתי מהרשימה, ' + gone.join(', ');
     }
     case 'phone_add': {
       const phone = normPhone(act.phone);
       if (!name || !/^[\d]{3,15}$/.test(phone)) return 'לא הבנתי את השם או את המספר, נסה שוב';
-      await updateData(x => { x.phones = [...x.phones.filter(y => sanitize(y.name) !== sanitize(name)), { name, phone }].slice(-300); });
+      await updateBox(who, x => { x.phones = [...x.phones.filter(y => sanitize(y.name) !== sanitize(name)), { name, phone }].slice(-300); });
       return 'שמרתי, ' + name + ', ' + phone.split('').join(' ');
     }
     case 'phone_find': { const m = pick(d.phones, name, 'name'); return m ? 'המספר של ' + m.name + ' הוא ' + m.phone.split('').join(' ') : 'אין לי מספר שמור של ' + name; }
     case 'phone_delete': {
       const m = d.phones.find(x => sanitize(x.name) === sanitize(name));
       if (!m) return 'אין לי מספר שמור של ' + name;
-      await updateData(x => { x.phones = x.phones.filter(y => y.name !== m.name); });
+      await updateBox(who, x => { x.phones = x.phones.filter(y => y.name !== m.name); });
       return 'מחקתי את המספר של ' + m.name;
     }
     case 'expense': {
       const amount = Number(act.amount), what = String(act.what || 'ללא פירוט').trim().slice(0, 100);
       if (!(amount > 0)) return 'לא הבנתי את הסכום, נסה שוב';
-      await updateData(x => { x.expenses = [...x.expenses.filter(y => y.t > now - 400 * 86400000), { t: now, amount, what }].slice(-600); });
-      return 'רשמתי ' + String(amount).replace('.', ' נקודה ') + ' שקלים על ' + what + ', והחודש יחד ' + String(total(inMonth(data.expenses, monthNow()))).replace('.', ' נקודה ') + ' שקלים';
+      await updateBox(who, x => { x.expenses = [...x.expenses.filter(y => y.t > now - 400 * 86400000), { t: now, amount, what }].slice(-600); });
+      return 'רשמתי ' + String(amount).replace('.', ' נקודה ') + ' שקלים על ' + what + ', והחודש יחד ' + String(total(inMonth(box(data, who).expenses, monthNow()))).replace('.', ' נקודה ') + ' שקלים';
     }
     case 'journal':
       if (!text) return 'לא שמעתי מה לרשום, נסה שוב';
-      await updateData(x => { x.journal = [...x.journal.filter(y => y.t > now - 400 * 86400000), { t: now, text }].slice(-300); });
+      await updateBox(who, x => { x.journal = [...x.journal.filter(y => y.t > now - 400 * 86400000), { t: now, text }].slice(-300); });
       return 'רשמתי ביומן, ' + text;
     case 'report': {
       const m = /^\d{4}-\d{2}$/.test(act.month || '') ? act.month : monthNow(), what = String(act.what || '').trim();
       const list = inMonth(d.expenses, m).filter(x => !what || alike(x.what, what)), full = reportText(d, m);
       if (!full) return 'אין רישומים ב' + monthName(m);
-      const sent = !what && await mail({ subject: 'סיכום ' + monthName(m), text: full });
+      const sent = !what && mailOf(who).length > 0 && await mail({ to: mailOf(who), subject: 'סיכום ' + monthName(m), text: full });
       return 'ב' + monthName(m) + ' הוצאת ' + String(total(list)).replace('.', ' נקודה ') + ' שקלים' + (what ? ' על ' + what : '') + (list.length === 1 ? ', בתשלום אחד' : ', ב ' + list.length + ' תשלומים') + (sent ? ', הפירוט המלא נשלח למייל' : '');
     }
     case 'quiz_stop': state.study = ''; return 'סיימנו את החזרה, כל הכבוד';
@@ -444,8 +487,8 @@ async function runData(act, state) {
   return 'לא הבנתי את הבקשה, נסה שוב';
 }
 // השמעת שירים ושיעורים מהספרייה של בעל הקו.
-async function playSongs(call, act, owner) {
-  const all = songsFor(owner), ids = (Array.isArray(act.ids) ? act.ids : [act.ids]).map(String);
+async function playSongs(call, act, who) {
+  const all = songsFor(who), ids = (Array.isArray(act.ids) ? act.ids : [act.ids]).map(String);
   if (!all.length) return 'הספרייה ריקה, אפשר להוסיף קבצים בדף הניהול';
   const queue = act.all === true ? [...all].sort(() => Math.random() - 0.5) : ids.map(i => all.find(x => x.id === i)).filter(Boolean);
   if (!queue.length) return 'לא מצאתי את זה בספרייה';
@@ -465,13 +508,17 @@ async function tick() {
   if (ticking || !resendKey || !emailTo.length) return;
   ticking = true;
   try {
-    const d = await loadData(), due = d.reminders.filter(x => x.at <= Date.now());
-    for (const r of due) if (await mail({ subject: 'תזכורת: ' + r.text, text: 'תזכורת מהקו\n\n' + r.text })) await updateData(x => { x.reminders = x.reminders.filter(y => y.at !== r.at || y.text !== r.text); });
+    const all = await loadData();
+    for (const who of ['', ...Object.keys(all.users)]) {
+    const d = box(all, who), to = mailOf(who), due = d.reminders.filter(x => x.at <= Date.now());
+    if (!to.length) continue;
+    for (const r of due) if (await mail({ to, subject: 'תזכורת: ' + r.text, text: 'תזכורת מהקו\n\n' + r.text })) await updateBox(who, x => { x.reminders = x.reminders.filter(y => y.at !== r.at || y.text !== r.text); });
     const m = monthNow();
     if (d.reportMonth && d.reportMonth < m) {
       const text = reportText(d, d.reportMonth);
-      if (!text || await mail({ subject: 'סיכום ' + monthName(d.reportMonth), text })) await updateData(x => { x.reportMonth = m; });
-    } else if (!d.reportMonth && (d.expenses.length || d.journal.length)) await updateData(x => { x.reportMonth = m; });
+      if (!text || await mail({ to, subject: 'סיכום ' + monthName(d.reportMonth), text })) await updateBox(who, x => { x.reportMonth = m; });
+    } else if (!d.reportMonth && (d.expenses.length || d.journal.length)) await updateBox(who, x => { x.reportMonth = m; });
+    }
   } catch (e) { console.error('[תזכורות]', e.message); } finally { ticking = false; }
 }
 setInterval(tick, 30000);
@@ -500,15 +547,15 @@ function splitWav(buf, sec) {
   return { parts, seconds: data.length / rate };
 }
 let lessonQueue = Promise.resolve();
-const processLesson = (path, title, hungUp) => { lessonQueue = lessonQueue.then(() => doLesson(path, title, hungUp)).catch(e => console.error('[שיעור]', e.message)); };
-async function doLesson(path, title, hungUp) {
+const processLesson = (path, title, hungUp, who) => { lessonQueue = lessonQueue.then(() => doLesson(path, title, hungUp, who)).catch(e => console.error('[שיעור]', e.message)); };
+async function doLesson(path, title, hungUp, who) {
   const name = title || 'שיעור ' + new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date());
   let buf = null;
   for (let i = 0; i < 8 && !buf; i++) {
     await pause(i ? 15000 : 3000);
     try { const b = await downloadRecording(path, 300000); if (b.subarray(0, 4).toString('latin1') === 'RIFF') buf = b; } catch (e) { console.error('[שיעור] הורדה:', e.message); }
   }
-  if (!buf) { if (!hungUp) await mail({ subject: 'ההקלטה לא הורדה: ' + name, text: 'לא הצלחתי להוריד את ההקלטה. היא שמורה בימות המשיח, בקובץ:\n' + path }); return; }
+  if (!buf) { if (!hungUp) await mail({ to: mailOf(who), subject: 'ההקלטה לא הורדה: ' + name, text: 'לא הצלחתי להוריד את ההקלטה. היא שמורה בימות המשיח, בקובץ:\n' + path }); return; }
   const { parts, seconds } = splitWav(buf, LESSON_CHUNK_SEC);
   buf = null;
   if (seconds && seconds < 3) return;
@@ -529,11 +576,13 @@ async function doLesson(path, title, hungUp) {
   let summary = '';
   if (failed < texts.length) try { summary = await generate([{ text: 'להלן תמלול של שיעור. כתוב סיכום מסודר בעברית: נושא השיעור, הנקודות העיקריות, מושגים והגדרות, ומשימות אם נאמרו. הסתמך על התמלול בלבד, ואל תוסיף מידע שלא נאמר. כתוב טקסט פשוט בלי Markdown.\n\n' + full }], { useModels: transcribeModels, ms: 120000, hedge: 120000 }); } catch (e) { console.error('[שיעור] סיכום:', e.message); }
   await updateData(d => {
-    d.songs = [...d.songs, { id: 'L' + Date.now(), title: name, path: '/' + String(path).replace(/^ivr2:/, '').replace(/^\/+/, '').replace(/\.wav$/i, ''), lesson: true }].slice(-300);
-    if (summary) d.lessons = [...d.lessons.filter(x => x.title !== name), { title: name, summary: summary.slice(0, 2500) }].slice(-8);
+    d.songs = [...d.songs, { id: 'L' + Date.now(), title: name, path: '/' + String(path).replace(/^ivr2:/, '').replace(/^\/+/, '').replace(/\.wav$/i, ''), lesson: true, ...(who ? { by: who } : {}) }].slice(-300);
+    if (who) d.users[who] ||= structuredClone(BOX);
+    const b = box(d, who);
+    if (summary) b.lessons = [...b.lessons.filter(x => x.title !== name), { title: name, summary: summary.slice(0, 2500) }].slice(-8);
   }).catch(() => {});
   const doc = name + (seconds ? '\nאורך: ' + Math.max(1, Math.round(seconds / 60)) + ' דקות' : '') + (failed ? '\nשים לב: ' + failed + ' קטעים לא תומללו. ההקלטה שמורה בימות המשיח: ' + path : '') + '\n\nסיכום\n' + (summary || 'לא נוצר סיכום.') + '\n\nתמלול מלא\n' + full;
-  await mail({ subject: 'תמלול: ' + name, text: doc, attachments: [{ filename: 'lesson.txt', content: Buffer.from('\ufeff' + doc, 'utf8').toString('base64') }] });
+  await mail({ to: mailOf(who), subject: 'תמלול: ' + name, text: doc, attachments: [{ filename: 'lesson.txt', content: Buffer.from('\ufeff' + doc, 'utf8').toString('base64') }] });
 }
 
 async function saveOut(kind, phone, items) {
@@ -595,42 +644,56 @@ async function processAudio(buf, history, ctx = {}) {
   // בלי סינון נושאים: קריאה אחת, מהקלטה לתשובה.
   if (!blockedTopics) {
     const past = ctx.past?.length ? '\nשיחות קודמות של המתקשר. השתמש בהן רק אם הוא מתייחס אליהן:\n' + ctx.past.map(x => isoDay(new Date(x.t)) + ': שאל: ' + x.q + ' | נענה: ' + x.a).join('\n') : '';
-    const base = INSTRUCTION + '\n\n' + nowText() + '\n' + style() + past + (ctx.study ? '\n' + ctx.study : '') + hist;
+    // מכובדים ואורחים נענים רק במודל הקל. בעל הקו, בכל המודלים.
+    const answerModels = ctx.owner ? models : liteModels;
+    const canSearch = searchOk() && ctx.owner;
+    const base = INSTRUCTION + (ctx.guest ? '\n\n' + GUEST_RULES : '') + '\n\n' + nowText() + '\n' + style(canSearch) + past + (ctx.study ? '\n' + ctx.study : '') + hist;
     const actions = [
       '{"type":"weather","place":"שם העיר באנגלית"}: שאלה על מזג אוויר.',
       '{"type":"zmanim","place":"שם העיר באנגלית","date":"YYYY-MM-DD"}: שאלה על שקיעה, זריחה, צאת הכוכבים, סוף זמן קריאת שמע או זמן אחר ביום. תאריך עברי ענה לבד לפי התאריך שלמעלה.',
       '{"type":"currency","amount":50,"from":"USD","to":"ILS"}: המרת מטבע או שער. מידות, משקלים וחשבון חשב לבד.',
-      '{"type":"forget"}: המתקשר ביקש במפורש למחוק את הזיכרון של השיחות.',
-      ...(searchOk() ? ['{"type":"search","question":"השאלה המלאה לחיפוש, כולל מה שנאמר קודם אם צריך"}: כל שאלה שדורשת מידע מהאינטרנט או מידע עדכני: מחירים, חנויות, מוצרים, טלפונים, כתובות, שעות פתיחה, חדשות, תחבורה, אתרים, או עובדה שאינך בטוח בה.'] : []),
-      '{"type":"think","question":"השאלה המלאה, כולל מה שנאמר קודם אם צריך"}: רק שאלה קשה באמת, שדורשת ניתוח, חישוב מורכב, השוואה מעמיקה, תכנון או כתיבה ארוכה, או כשהמתקשר מבקש "תחשוב טוב". שאלה רגילה ענה לבד.',
-      ...(songsFor(ctx.owner).length ? ['{"type":"play","ids":["מזהה"],"all":false}: בקשה להשמיע שיר או שיעור מהספרייה. בחר את כל המזהים המתאימים לשם שנאמר, גם אם לא נאמר במדויק. להשמעת הכול כתוב all כ-true. אם אין התאמה, השאר ids ריק. הספרייה: ' + songsFor(ctx.owner).slice(-200).map(x => x.id + '=' + x.title).join('; ')] : []),
-      ...(ctx.owner ? [
-        ...dataActions(),
+      ...(ctx.guest && secretaryOn ? ['{"type":"message"}: המתקשר מבקש להשאיר הודעה, לדבר עם ' + (secretaryName || 'בעל הקו') + ' או לחפש אותו.'] : []),
+      ...(ctx.guest ? [] : ['{"type":"forget"}: המתקשר ביקש במפורש למחוק את הזיכרון של השיחות.']),
+      ...(canSearch ? ['{"type":"search","question":"השאלה המלאה לחיפוש, כולל מה שנאמר קודם אם צריך"}: כל שאלה שדורשת מידע מהאינטרנט או מידע עדכני: מחירים, חנויות, מוצרים, טלפונים, כתובות, שעות פתיחה, חדשות, תחבורה, אתרים, או עובדה שאינך בטוח בה.'] : []),
+      ...(ctx.guest ? [] : ['{"type":"think","question":"השאלה המלאה, כולל מה שנאמר קודם אם צריך"}: רק שאלה קשה באמת, שדורשת ניתוח, חישוב מורכב, השוואה מעמיקה, תכנון או כתיבה ארוכה, או כשהמתקשר מבקש "תחשוב טוב". שאלה רגילה ענה לבד.']),
+      ...(!ctx.guest && songsFor(ctx.who).length ? ['{"type":"play","ids":["מזהה"],"all":false}: בקשה להשמיע שיר או שיעור מהספרייה. בחר את כל המזהים המתאימים לשם שנאמר, גם אם לא נאמר במדויק. להשמעת הכול כתוב all כ-true. אם אין התאמה, השאר ids ריק. הספרייה: ' + songsFor(ctx.who).slice(-200).map(x => x.id + '=' + x.title).join('; ')] : []),
+      ...(ctx.owner || ctx.vip ? [
+        ...dataActions(box(data || DATA_EMPTY, ctx.who)),
         '{"type":"lesson","title":"שם השיעור אם נאמר"}: בקשה להקליט שיעור, הרצאה או שיחה ארוכה.',
         '{"type":"note","title":"כותרת קצרה","text":"הטקסט המלא שהוכתב, מפוסק ובלי שינוי תוכן"}: בקשה לרשום, להכתיב או לשלוח לעצמו למייל.',
-        '{"type":"email","name":"שם הנמען","text":"ההודעה בגוף ראשון, כפי שהמתקשר ביקש, בלי להוסיף פרטים"}: בקשה לשלוח מייל או הודעה לאדם אחר. אנשי הקשר: ' + (allContacts().map(c => c.name).join(', ') || 'אין עדיין') + '. בחר את השם מהרשימה בדיוק כפי שהוא כתוב, ואם אין התאמה כתוב את השם שנאמר.'
+        ...(ctx.vip ? [] : ['{"type":"email","name":"שם הנמען","text":"ההודעה בגוף ראשון, כפי שהמתקשר ביקש, בלי להוסיף פרטים"}: בקשה לשלוח מייל או הודעה לאדם אחר. אנשי הקשר: ' + (allContacts().map(c => c.name).join(', ') || 'אין עדיין') + '. בחר את השם מהרשימה בדיוק כפי שהוא כתוב, ואם אין התאמה כתוב את השם שנאמר.'])
       ] : [])
     ];
     const prompt = base + '\nזוהי הקלטת שמע של שאלה או בקשה בטלפון. ענה בשפה שבה המתקשר דיבר. ' + SPOKEN
       + '\nברוב הפניות ענה ב-reply והשאר action ריק (null). רק אם הפנייה היא אחת מאלה, מלא action, ואל תענה עליה בעצמך:\n' + actions.join('\n')
       + '\nאם לא נאמרה עיר: ' + defaultCity + '. בתרגום, מלא ב-written את התרגום בכתב המקורי של השפה.'
       + ' החזר JSON בלבד: {"transcript":"הפנייה כפי שנאמרה, בניסוח ברור","reply":"תשובה להקראה","written":"","action":null}';
-    const raw = await generate([audio, { text: prompt }], { library: true, info: aInfo });
+    const raw = await generate([audio, { text: prompt }], { library: true, useModels: answerModels, info: aInfo });
     const x = parseJson(raw);
     if (!x) return { transcript: 'הקלטת קול', reply: raw.replace(/^[\s\S]*"reply"\s*:\s*"/, '').replace(/"\s*,\s*"(written|action)"[\s\S]*$/, ''), models: { answer: aInfo.model } };
     const transcript = sanitize(x.transcript || 'הקלטה עובדה'), act = x.action && typeof x.action === 'object' ? x.action : {}, used = { answer: aInfo.model };
     if (act.type === 'weather' || act.type === 'zmanim') {
       const zm = act.type === 'zmanim';
       const data = zm ? await getZmanim(String(act.place || ''), String(act.date || '')) : await getWeather(String(act.place || ''));
-      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + '\nהנתונים:\n' + data + '\nענה רק על מה שנשאלת ולפי הנתונים בלבד.' + (zm ? ' אמור שהזמן הוא לפי חישוב, ולמעשה יש לבדוק בלוח מוסמך. אל תפסוק הלכה.' : '') + ' ' + SPOKEN + ' החזר את התשובה בלבד.' }], { info: aInfo });
+      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + '\nהנתונים:\n' + data + '\nענה רק על מה שנשאלת ולפי הנתונים בלבד.' + (zm ? ' אמור שהזמן הוא לפי חישוב, ולמעשה יש לבדוק בלוח מוסמך. אל תפסוק הלכה.' : '') + ' ' + SPOKEN + ' החזר את התשובה בלבד.' }], { useModels: answerModels, info: aInfo });
       return { transcript, reply, models: used };
     }
     if (act.type === 'currency') {
       const c = await convertCurrency(act.amount, act.from, act.to);
       return { transcript, ...(typeof c === 'string' ? { reply: c } : c), models: used };
     }
+    if (ctx.guest && act.type === 'message' && secretaryOn) return { transcript, reply: '', action: { type: 'message' }, models: used };
+    if (ctx.guest && !['weather', 'zmanim', 'currency'].includes(act.type)) return { transcript, reply: x.reply || 'השירות לאורחים מוגבל, ולא כולל את הבקשה הזאת', models: used };
+    // בעל הקו אמר מילת הפעלה: מעבר מיד למודל החזק, עם תשובה מפורטת.
+    const plainAct = !['play', 'lesson', 'note', 'email', 'forget', 'weather', 'zmanim', 'currency', 'search', 'message', 'reminder_add', 'reminder_list', 'reminder_delete', 'list_add', 'list_remove', 'list_read', 'list_clear', 'phone_add', 'phone_find', 'phone_delete', 'expense', 'journal', 'report', 'quiz', 'quiz_stop'].includes(act.type);
+    if (ctx.owner && plainAct && hasDeepWord(transcript)) { act.type = 'think'; act.question = transcript; act.full = true; }
+    else if (plainAct && hasFastWord(transcript)) { act.type = 'fast'; act.question = transcript; }
+    if (act.type === 'fast') {
+      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + '\nענה במשפט אחד קצר וישיר, עם התשובה בלבד. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { useModels: liteModels, info: aInfo, ms: 15000, hedge: 6000 });
+      return { transcript, reply, models: { answer: aInfo.model } };
+    }
     if (act.type === 'think') {
-      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + (act.question ? '\nהשאלה במלואה: ' + act.question : '') + '\nחשוב היטב, בדוק את עצמך, וענה תשובה מדויקת ומועילה. עד שמונה משפטים, אלא אם ביקשו יותר. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { useModels: deepModels, info: aInfo, ms: 38000, hedge: 24000 });
+      const reply = await generate([{ text: base + '\nשאלת המתקשר: ' + transcript + (act.question ? '\nהשאלה במלואה: ' + act.question : '') + (act.full ? '\nחשוב היטב וענה תשובה מפורטת ומלאה ככל האפשר: הסבר כל נקודה, תן דוגמאות, פרט שלב אחרי שלב, ואל תחסוך באורך. ' : '\nחשוב היטב, בדוק את עצמך, וענה תשובה מדויקת ומועילה. הארך ופרט כמה שהשאלה דורשת. ') + SPOKEN + ' החזר את התשובה בלבד.' }], { useModels: deepModels, info: aInfo, ms: 38000, hedge: 24000 });
       return { transcript, reply, models: { answer: aInfo.model } };
     }
     if (act.type === 'search') {
@@ -640,12 +703,12 @@ async function processAudio(buf, history, ctx = {}) {
         searchState = 'on';
         return { transcript, reply, models: used };
       } catch (e) {
-        if (String(e.status || e.message).includes('429') || /quota/i.test(e.message)) { searchState = 'blocked'; searchOffUntil = Date.now() + 3600000; }
+        if (/429|402/.test(String(e.status || e.message)) || /quota/i.test(e.message)) { searchState = 'blocked'; searchOffUntil = Date.now() + 3600000; }
         const reply = await generate([{ text: ask + '\nהחיפוש באינטרנט אינו זמין כרגע. אמור זאת במשפט קצר, ותן את המידע הכללי שיש לך בלי להמציא מחירים או מספרים. ' + SPOKEN + ' החזר את התשובה בלבד.' }], { info: aInfo });
         return { transcript, reply, models: used };
       }
     }
-    if (SHARED_ACTIONS.includes(act.type) || (ctx.owner && OWNER_ACTIONS.includes(act.type))) return { transcript, reply: '', action: act, models: used };
+    if (SHARED_ACTIONS.includes(act.type) || ((ctx.owner || (ctx.vip && act.type !== 'email')) && OWNER_ACTIONS.includes(act.type))) return { transcript, reply: '', action: act, models: used };
     return { transcript, reply: x.reply || '', written: String(x.written || '').trim(), models: used };
   }
 
@@ -662,7 +725,8 @@ async function processAudio(buf, history, ctx = {}) {
 // פועל רק כשמוגדר SECRETARY_PIN (4 ספרות) וגם ALLOWED_PHONES.
 // מתקשר מורשה מקבל את קו ה-AI ויכול לשמוע הודעות אחרי הקשת הקוד. כל מתקשר אחר מגיע למזכיר ומשאיר הודעה.
 const secretaryPin = env('SECRETARY_PIN');
-const secretaryOn = /^\d{4}$/.test(secretaryPin) && allowedPhones.size > 0;
+// המזכיר כבוי. להפעלה מחדש: SECRETARY=on.
+const secretaryOn = env('SECRETARY').toLowerCase() === 'on' && /^\d{4}$/.test(secretaryPin) && allowedPhones.size > 0;
 const secretaryName = sanitize(env('SECRETARY_NAME'));
 const SECRETARY_FILE = 'ivr2:/secretary_messages.txt';
 const MAX_MESSAGES = 200;
@@ -845,26 +909,27 @@ async function playMessages(call) {
   }
   await call.id_list_message([{ type: 'text', data: 'אין הודעות נוספות' }], { prependToNextAction: true });
 }
-// שרת חינמי נרדם אחרי 15 דקות. פנייה עצמית כל 10 דקות שומרת שהמזכיר יענה מיד.
-if (secretaryOn && env('RENDER_EXTERNAL_URL')) setInterval(() => fetch(env('RENDER_EXTERNAL_URL') + '/health').catch(() => {}), 600000);
+// שרת חינמי נרדם אחרי 15 דקות. פנייה עצמית כל 10 דקות שומרת שהקו יענה מיד ושהתזכורות יישלחו בזמן.
+if (env('RENDER_EXTERNAL_URL')) setInterval(() => fetch(env('RENDER_EXTERNAL_URL') + '/health').catch(() => {}), 600000);
 
 // פעולות שדורשות המשך שיחה. מחזיר את מה שיוקרא למתקשר.
 async function runAction(call, act, phone, state) {
   if (act.type === 'forget') { await remember(phone, [], true); return 'מחקתי את הזיכרון של השיחות הקודמות'; }
-  if (act.type === 'play') return playSongs(call, act, state.owner);
+  if (act.type === 'play') return playSongs(call, act, state.who);
   if (act.type === 'list_clear') {
     if (await tapKey(call, 'למחוק את כל רשימת ' + (act.list || 'קניות') + ', לאישור הקש אחת, לביטול הקש שתיים', ['1', '2'], 10) !== '1') return 'לא מחקתי';
-    const d = await loadData(), k = Object.keys(d.lists).find(x => sanitize(x) === sanitize(act.list || 'קניות'));
+    const d = box(await loadData(), state.who), k = Object.keys(d.lists).find(x => sanitize(x) === sanitize(act.list || 'קניות'));
     if (!k) return 'לא מצאתי רשימה כזאת';
-    await updateData(x => { delete x.lists[k]; });
+    await updateBox(state.who, x => { delete x.lists[k]; });
     return 'הרשימה נמחקה';
   }
   if (!['lesson', 'note', 'email'].includes(act.type)) return runData(act, state);
   if (!resendKey || !emailTo.length) return 'המייל עדיין לא מוגדר בקו';
+  if (!mailOf(state.who).length) return NO_MAIL;
   if (act.type === 'note') {
     const text = String(act.text || '').trim();
     if (!text) return 'לא שמעתי מה לרשום, נסה שוב';
-    return await mail({ subject: 'פתק מהקו: ' + (act.title || text), text }) ? 'רשמתי ושלחתי לך למייל' : 'לא הצלחתי לשלוח את הפתק, נסה שוב';
+    return await mail({ to: mailOf(state.who), subject: 'פתק מהקו: ' + (act.title || text), text }) ? 'רשמתי ושלחתי לך למייל' : 'לא הצלחתי לשלוח את הפתק, נסה שוב';
   }
   if (act.type === 'email') {
     const c = findContact(act.name), text = String(act.text || '').trim();
@@ -880,42 +945,90 @@ async function runAction(call, act, phone, state) {
   try {
     record = await call.read([{ type: 'text', data: sanitize('מתחיל להקליט אחרי הצפצוף, הנח את הטלפון קרוב למרצה, לסיום הקש סולמית או נתק') }], 'record', { file_name: file, no_confirm_menu: true, save_on_hangup: true, min_length: 1, max_length: LESSON_MAX_SEC });
   } catch (e) {
-    if (e instanceof HangupError) processLesson(path, title, true);
+    if (e instanceof HangupError) processLesson(path, title, true, state.who);
     throw e;
   }
   if (!record || record === 'None') return 'לא הוקלט שיעור';
-  processLesson(String(record), title, false);
+  processLesson(String(record), title, false, state.who);
   return 'ההקלטה נשמרה, התמלול והסיכום יגיעו למייל, בשיעור ארוך זה יכול לקחת זמן';
 }
 
-async function callHandler(call) {
+// דיווח לבעל הקו על שיחה של מתקשר אחר: מי, מתי, כמה זמן וכמה שאלות. תוכן השאלות לא נשלח, כי המתקשר לא יודע שהוא נשמר. נשלח לכתובת הראשונה בלבד, כדי לא לגמור את מכסת המיילים.
+function guestReport(phone, startedAt, items) {
+  if (!items.length || !emailTo.length) return;
+  const sec = Math.round((Date.now() - startedAt) / 1000), when = new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' }).format(new Date(startedAt));
+  const who = nameOf(phone), long = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0') + ' דקות';
+  return mail({ to: emailTo.slice(0, 1), subject: 'שיחה בקו מ-' + who + ', ' + long, text: 'התקשר: ' + who + (phone && nameOf(phone) !== phone ? ' (' + phone + ')' : '') + '\nמתי: ' + when + '\nמשך השיחה: ' + long + '\nמספר השאלות: ' + items.length });
+}
+async function adminHandler(call, owner) {
+  if (!owner) { await call.id_list_message([{ type: 'text', data: 'הניהול מיועד לבעל הקו בלבד' }], { prependToNextAction: true }); return call.hangup(); }
+  while (true) {
+    const num = await call.read([{ type: 'text', data: sanitize('הקישו את המספר שברצונכם להוסיף למערכת, ובסיום סולמית. לסיום, הקישו סולמית בלבד') }], 'tap', { max_digits: 11, min_digits: 0, sec_wait: 12, allow_empty: true, empty_val: 'None' });
+    if (!num || num === 'None') return call.id_list_message([{ type: 'text', data: 'סיימנו, יום טוב' }]);
+    const phone = normPhone(String(num));
+    if (!/^0\d{8,9}$/.test(phone)) { await call.id_list_message([{ type: 'text', data: 'המספר אינו תקין, ננסה שוב' }], { prependToNextAction: true }); continue; }
+    const spoken = phone.split('').join(' ');
+    // הקלטת שם האיש, ותמלול קצר.
+    let name = '';
+    const file = 'adm_' + Date.now();
+    const rec = await call.read([{ type: 'text', data: sanitize('אמרו את שם האיש ובסיום סולמית, או הקישו סולמית לדילוג') }], 'record', { file_name: file, no_confirm_menu: true, min_length: 0, max_length: 8 });
+    if (rec && rec !== 'None') {
+      const buf = await fetchRecording(String(rec));
+      if (buf && buf.length >= 500) { try { name = sanitize(await generate([audioPart(buf), { text: 'תמלל שם פרטי של אדם בעברית, מילה או שתיים בלבד, בלי ניקוד. החזר את השם בלבד.' }], { useModels: transcribeModels })); } catch (e) { console.error('[ניהול] שם:', e.message); } }
+    }
+    const key = await tapKey(call, 'להוספת ' + (name ? name + ', ' : '') + 'מספר ' + spoken + ', הקישו אחת. לביטול הקישו שתיים', ['1', '2'], 12);
+    if (key !== '1') { await call.id_list_message([{ type: 'text', data: 'בוטל' }], { prependToNextAction: true }); continue; }
+    try {
+      await updateData(d => { d.vip = [...new Set([...(d.vip || []), phone])].slice(0, 300); if (name) { d.names ||= {}; d.names[phone] = name; } });
+      await call.id_list_message([{ type: 'text', data: sanitize((name || 'המספר') + ' נוסף למערכת') }], { prependToNextAction: true });
+    } catch (e) { console.error('[ניהול]', e.message); await call.id_list_message([{ type: 'text', data: 'לא הצלחתי לשמור, ננסה שוב' }], { prependToNextAction: true }); }
+  }
+}
+// בעל הקו מקבל את המפתח בתשלום לכל אורך השיחה. כל מתקשר אחר מקבל את החינמי.
+const callHandler = call => tier.run(allowedPhones.has(normPhone(String(call?.values?.ApiPhone || call?.req?.query?.ApiPhone || ''))) ? 'paid' : 'free', () => handleCall(call));
+async function handleCall(call) {
   const id = String(call?.callId || call?.values?.ApiCallId || Date.now());
   const phone = String(call?.values?.ApiPhone || call?.req?.query?.ApiPhone || 'לא מזוהה');
-  const me = normPhone(phone), owner = allowedPhones.has(me), state = { owner, study: '' };
+  const me = normPhone(phone), owner = allowedPhones.has(me), state = { owner, who: owner || !allowedPhones.size ? '' : me, study: '' };
   if (!data) await loadData().catch(e => console.error('[נתונים] טעינה נכשלה:', e.message));
-  if (allowedPhones.size && !owner && !isFamily(me)) {
+  const guest = allowedPhones.size > 0 && !owner, vip = guest && isVip(me);
+  // שלוחה 3: ניהול בקול, רק לבעל הקו. הוספת מספר מורשה, עם חיפוש או בלי.
+  if (String(call?.values?.ApiExtension || call?.extension || '') === '3') return adminHandler(call, owner);
+  if (guest && !vip && !guestAi) {
     if (secretaryOn) return secretaryHandler(call, phone);
     await call.id_list_message([{ type: 'text', data: sanitize(NOT_ALLOWED_REPLY) }], { prependToNextAction: true });
     return call.hangup();
   }
   activeCalls.set(id, { id, phone, status: 'פעילה', startedAt: new Date().toISOString() });
-  const history = [], toSave = [], pastLoading = recall(me);
+  const history = [], toSave = [], pastLoading = guest && !vip ? Promise.resolve([]) : recall(me);
+  const startedAt = Date.now(), drop = async text => { await call.id_list_message([{ type: 'text', data: sanitize(text) }], { prependToNextAction: true }); return call.hangup(); };
+  const BUSY = 'הקו נדרש כרגע לשיחה אחרת, אפשר להתקשר שוב בעוד כמה דקות, תודה ולהתראות';
   try {
+    if (owner) ownerCalls.set(id, Date.now());
     if (secretaryOn && owner) await playMessages(call);
     let first = true;
     while (true) {
-      const prompt = first ? 'שלום, שאל אחרי הצפצוף, ובסיום הקש סולמית' : 'אפשר לשאול עוד, ובסיום הקש סולמית';
+      if (owner) ownerCalls.set(id, Date.now());
+      if (guest && ownerOnLine()) return await drop(BUSY);
+      if (guest && guestLeft(me, vip) <= 0) return await drop('הגעת למגבלת השאלות להיום, אפשר להתקשר שוב מחר, תודה ולהתראות');
+      const prompt = first && guest ? GUEST_GREETING : first ? 'שלום, שאל אחרי הצפצוף, ובסיום הקש סולמית' : 'אפשר לשאול עוד, ובסיום הקש סולמית';
       first = false;
-      const record = await call.read([{ type: 'text', data: sanitize(prompt) }], 'record', { min_length: 1, no_confirm_menu: true });
+      const record = await call.read([{ type: 'text', data: sanitize(prompt) }], 'record', { min_length: 1, no_confirm_menu: true, ...(guest ? { max_length: vip ? 120 : 30 } : {}) });
       if (!record || record === 'None') return call.id_list_message([{ type: 'text', data: 'תודה רבה ולהתראות' }]);
       let buf;
       try { buf = await downloadRecording(record); }
       catch (e) { console.error('[הקלטה] ההורדה נכשלה:', e.message); await call.id_list_message([{ type: 'text', data: 'תקלה בהורדת ההקלטה נסה שוב' }], { prependToNextAction: true }); continue; }
       if (!buf || buf.length < 500) { await call.id_list_message([{ type: 'text', data: 'לא שמעתי שאלה אנא נסה שוב' }], { prependToNextAction: true }); continue; }
+      if (guest) { if (!vip) guestCount.all++; guestCount.phones.set(me, (guestCount.phones.get(me) || 0) + 1); }
       let reply = '', transcript = '', used = {}, written = '', failed = false, action = null;
       const t0 = Date.now();
-      try { const x = await processAudio(buf, history, { owner, past: await pastLoading, study: state.study }); reply = x.reply; action = x.action; transcript = x.transcript; used = x.models || {}; written = x.written || ''; }
+      try { const x = await processAudio(buf, history, { owner, who: state.who, guest: guest && !vip, vip, past: await pastLoading, study: state.study }); reply = x.reply; action = x.action; transcript = x.transcript; used = x.models || {}; written = x.written || ''; }
       catch (e) { console.error(e); failed = true; reply = e.status === 408 ? 'מצטערים לקח יותר מדי זמן לענות נסה שוב' : e.status === 429 ? 'המכסה החינמית נגמרה כרגע, נסה שוב מאוחר יותר' : 'מצטער הייתה תקלה בעיבוד השאלה אפשר לנסות שוב'; }
+      if (action?.type === 'message') {
+        if (transcript) toSave.push({ time: new Date().toISOString(), question: transcript, answer: 'עבר למזכיר להשארת הודעה' });
+        return await secretaryHandler(call, phone);
+      }
+      if (guest && ownerOnLine()) { if (!failed) toSave.push({ time: new Date().toISOString(), question: transcript, answer: reply }); return await drop(BUSY); }
       if (action) {
         try { reply = await runAction(call, action, me, state); }
         catch (e) {
@@ -928,10 +1041,10 @@ async function callHandler(call) {
       // מראי מקומות מוקראים באותיות (סימן תיו קוף סמך בית). SPELL_REFERENCES=off מכבה.
       if (env('SPELL_REFERENCES').toLowerCase() !== 'off') reply = spellReferences(reply);
       reply = sanitize(reply) || 'מצטער לא הצלחתי לנסח תשובה נסה שוב';
-      if (logCalls && (owner || !isFamily(me))) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', sefaria: used.searches || [], transcript, reply }));
+      if (logCalls && (!guest)) console.log('[שאלה] ' + JSON.stringify({ call: id.slice(0, 6), phone, sec: ((Date.now() - t0) / 1000).toFixed(1), transcribeModel: used.transcribe || '-', answerModel: used.answer || '-', sefaria: used.searches || [], transcript, reply }));
       if (!failed && !isRefusal(reply)) history.push({ user: transcript, reply });
       if (!failed && action?.type !== 'forget') toSave.push({ time: new Date().toISOString(), question: transcript, answer: plain + (written ? '\n' + written : '') });
-      if (owner || !isFamily(me)) conversations.push({ time: new Date().toISOString(), phone, callId: id, user: transcript, gemini: reply });
+      if (!guest) conversations.push({ time: new Date().toISOString(), phone, callId: id, user: transcript, gemini: reply });
       if (conversations.length > 1000) conversations.shift();
       // התשובה מושמעת, ואחריה אפשר להקיש 4 כדי לשמוע אותה שוב מילה במילה.
       await call.id_list_message([{ type: 'text', data: reply }], { prependToNextAction: true });
@@ -941,14 +1054,18 @@ async function callHandler(call) {
         await call.id_list_message([{ type: 'text', data: reply }], { prependToNextAction: true });
       }
     }
-  } finally { activeCalls.delete(id); remember(me, toSave); if (!isFamily(me)) saveOut('ai', me, toSave); }
+  } finally {
+    activeCalls.delete(id); ownerCalls.delete(id);
+    if (guest) { guestReport(me, startedAt, toSave); if (vip) remember(me, toSave); }
+    else { remember(me, toSave); saveOut('ai', me, toSave); }
+  }
 }
 
 const router = YemotRouter({ printLog: true, defaults: { removeInvalidChars: true, id_list_message: { removeInvalidChars: true } }, uncaughtErrorHandler: e => console.error(e) });
 router.all('/yemot', callHandler);
 app.use('/', router);
 
-app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, contacts: allContacts().length, family: new Set([...familyPhones, ...(data?.family || [])]).size, songs: data?.songs?.length || 0, reminders: data?.reminders?.length || 0, search: searchState, data: Boolean(data), deep: deepModels[0], version: 8, models }));
+app.get('/health', (req, res) => res.json({ ok: true, status: 'online', extension: 2, secretary: secretaryOn, save: Boolean(saveUrl), email: resendKey ? emailTo.length : 0, contacts: allContacts().length, songs: data?.songs?.length || 0, reminders: data?.reminders?.length || 0, paid: paidClients.length, guests: guestAi, vip: new Set([...envVip, ...(data?.vip || [])]).size, search: paidClients.length ? searchState : 'no paid key', data: Boolean(data), deep: deepModels[0], version: 23, models }));
 app.post('/api/verify-auth', (req, res) => req.body?.password === dashboardPassword ? res.json({ ok: true }) : res.status(401).json({ ok: false }));
 app.get('/api/conversations', (req, res) => {
   if ((req.headers['x-dashboard-key'] || req.query.key) !== dashboardPassword) return res.status(401).json({ error: 'unauthorized' });
@@ -961,7 +1078,7 @@ app.post('/api/test-ai', async (req, res) => {
 });
 app.get('/', (req, res) => res.type('html').send('<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><title>קו AI</title><style>body{font-family:system-ui;max-width:900px;margin:40px auto;padding:20px}input,button{padding:10px;margin:4px}</style><h1>קו טלפון אישי עם בינה מלאכותית</h1><p>המערכת מחוברת לשלוחה 2.</p><p><a href="/health">בדיקת Health</a></p><input id="p" type="password" placeholder="סיסמה"><button onclick="login()">כניסה</button><pre id="out"></pre><script>let k="";async function login(){let p=document.getElementById("p").value,r=await fetch("/api/verify-auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:p})});if(r.ok){k=p;let x=await fetch("/api/conversations",{headers:{"x-dashboard-key":k}});document.getElementById("out").textContent=JSON.stringify(await x.json(),null,2)}else alert("סיסמה שגויה")}</script></html>'));
 
-// ===== דף ניהול: אנשי קשר, משפחה ושירים =====
+// ===== דף ניהול: אנשי קשר ושירים =====
 let badLogins = 0;
 setInterval(() => { badLogins = 0; }, 600000);
 const manageAuth = (req, res, next) => {
@@ -970,7 +1087,7 @@ const manageAuth = (req, res, next) => {
   if (req.headers['x-dashboard-key'] !== dashboardPassword) { badLogins++; return res.status(401).json({ error: 'סיסמה שגויה' }); }
   next();
 };
-const manageView = d => ({ contacts: d.contacts, family: d.family, songs: d.songs.map(x => ({ id: x.id, title: x.title })) });
+const manageView = d => ({ contacts: d.contacts, vip: (d.vip || []).map(x => [d.names?.[x], x, d.vipMail[x]].filter(Boolean).join(' ')), songs: d.songs.filter(x => !x.by).map(x => ({ id: x.id, title: x.title })) });
 const manageRun = fn => async (req, res) => { try { res.json(await fn(req)); } catch (e) { console.error('[ניהול]', e.message); res.status(e.status || 500).json({ error: e.message }); } };
 const bad = m => Object.assign(new Error(m), { status: 400 });
 app.get('/api/manage', manageAuth, manageRun(async () => manageView(await loadData())));
@@ -980,8 +1097,17 @@ app.post('/api/manage', manageAuth, manageRun(async req => {
     if (!m) throw bad('השורה לא תקינה: ' + line);
     return { name: m[1].trim(), email: m[2] };
   });
-  const family = String(req.body?.family || '').split(/[\n,;]+/).map(x => x.trim()).filter(Boolean).map(x => { const n = normPhone(x); if (!/^0\d{8,9}$/.test(n)) throw bad('מספר לא תקין: ' + x); return n; });
-  await updateData(d => { d.contacts = contacts.slice(0, 100); d.family = [...new Set(family)].slice(0, 50); });
+  const vip = [], vipMail = {}, names = {};
+  for (const line of String(req.body?.vip || '').split(/\n+/)) {
+    const tokens = line.split(/[\s,;]+/).filter(Boolean);
+    if (!tokens.length) continue;
+    const email = tokens.find(t => /^\S+@\S+\.\S+$/.test(t));
+    const phones = tokens.filter(t => /\d{7,}/.test(t.replace(/\D/g, ''))).map(normPhone).filter(n => /^0\d{8,9}$/.test(n));
+    const name = tokens.filter(t => t !== email && !/\d/.test(t)).join(' ').trim();
+    if (!phones.length) throw bad('שורה ללא מספר תקין: ' + line);
+    for (const pn of phones) { vip.push(pn); if (email) vipMail[pn] = email; if (name && phones.length === 1) names[pn] = name; }
+  }
+  await updateData(d => { d.contacts = contacts.slice(0, 100); d.vip = [...new Set(vip)].slice(0, 300); d.vipMail = vipMail; d.names = { ...(d.names || {}), ...names }; });
   return manageView(data);
 }));
 app.post('/api/song', manageAuth, express.raw({ type: () => true, limit: '60mb' }), manageRun(async req => {
@@ -1003,13 +1129,13 @@ app.delete('/api/song/:id', manageAuth, manageRun(async req => {
   if (!m.lesson) yemotApi('FileAction', { action: 'delete', what: 'ivr2:' + m.path + '.wav' }).catch(e => console.error('[שיר] מחיקה:', e.message));
   return manageView(data);
 }));
-app.get('/manage', (req, res) => res.type('html').send(`<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ניהול הקו</title><style>body{font:18px system-ui;max-width:640px;margin:30px auto;padding:0 16px}textarea,input{width:100%;box-sizing:border-box;font:inherit;padding:8px}textarea{height:110px}button{font:inherit;padding:8px 18px;margin:8px 0;cursor:pointer}li{margin:6px 0}li button{padding:2px 10px;margin:0 8px}#msg{font-weight:bold;min-height:1.5em}</style><h1>ניהול הקו</h1><p id="msg" role="status"></p><form id="login"><label>סיסמה<input id="p" type="password"></label><button>כניסה</button></form><div id="main" hidden><h2>אנשי קשר למייל</h2><p>שורה לכל אחד: שם, רווח, מייל</p><textarea id="c" aria-label="אנשי קשר" placeholder="משה moshe@example.com"></textarea><h2>מספרים של המשפחה</h2><p>מספר בכל שורה</p><textarea id="f" aria-label="מספרי משפחה" dir="ltr"></textarea><button id="save">שמירה</button><h2>שירים ושיעורים</h2><p>בחר קבצי שמע שלך, עד 50 מגה לקובץ. שם הקובץ הוא השם שאומרים בקו.</p><input id="s" type="file" accept="audio/*" multiple aria-label="קבצי שמע"><button id="up">העלאה</button><ul id="l"></ul></div><script>
+app.get('/manage', (req, res) => res.type('html').send(`<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ניהול הקו</title><style>body{font:18px system-ui;max-width:640px;margin:30px auto;padding:0 16px}textarea,input{width:100%;box-sizing:border-box;font:inherit;padding:8px}textarea{height:110px}button{font:inherit;padding:8px 18px;margin:8px 0;cursor:pointer}li{margin:6px 0}li button{padding:2px 10px;margin:0 8px}#msg{font-weight:bold;min-height:1.5em}</style><h1>ניהול הקו</h1><p id="msg" role="status"></p><form id="login"><label>סיסמה<input id="p" type="password"></label><button>כניסה</button></form><div id="main" hidden><h2>אנשי קשר למייל</h2><p>שורה לכל אחד: שם, רווח, מייל</p><textarea id="c" aria-label="אנשי קשר" placeholder="משה moshe@example.com"></textarea><h2>מספרים מורשים</h2><p>שורה לכל אחד: שם ומספר. למייל אישי, הוסיפו מייל באותה שורה.</p><p>רק מי שכאן יכול להיכנס לקו, חוץ ממך. אפשר להדביק כמה מספרים, עם פסיק או רווח ביניהם. לתזכורות, פתקים ושיעורים במייל, כתוב ליד המספר גם מייל.</p><textarea id="v" aria-label="מספרים מורשים" dir="ltr"></textarea><button id="save">שמירה</button><h2>שירים ושיעורים</h2><p>בחר קבצי שמע שלך, עד 50 מגה לקובץ. שם הקובץ הוא השם שאומרים בקו.</p><input id="s" type="file" accept="audio/*" multiple aria-label="קבצי שמע"><button id="up">העלאה</button><ul id="l"></ul></div><script>
 const $=i=>document.getElementById(i),say=t=>$("msg").textContent=t;let k="";
 async function api(u,o={}){const r=await fetch(u,{...o,headers:{...(o.headers||{}),"x-dashboard-key":k}}),j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||"תקלה");return j}
 function songs(j){$("l").replaceChildren(...j.songs.map(x=>{const li=document.createElement("li"),b=document.createElement("button");li.textContent=x.title;b.textContent="הסרה";b.onclick=async()=>{if(!confirm("להסיר את "+x.title+"?"))return;try{songs(await api("/api/song/"+x.id,{method:"DELETE"}));say("הוסר")}catch(e){say(e.message)}};li.append(b);return li}))}
-function show(j){$("c").value=j.contacts.map(x=>x.name+" "+x.email).join("\\n");$("f").value=j.family.join("\\n");songs(j)}
+function show(j){$("c").value=j.contacts.map(x=>x.name+" "+x.email).join("\\n");$("v").value=j.vip.join("\\n");songs(j)}
 $("login").onsubmit=async e=>{e.preventDefault();k=$("p").value;try{show(await api("/api/manage"));$("login").hidden=true;$("main").hidden=false;say("")}catch(x){say(x.message)}};
-$("save").onclick=async()=>{try{show(await api("/api/manage",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({contacts:$("c").value,family:$("f").value})}));say("נשמר")}catch(x){say(x.message)}};
+$("save").onclick=async()=>{try{show(await api("/api/manage",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({contacts:$("c").value,vip:$("v").value})}));say("נשמר")}catch(x){say(x.message)}};
 $("up").onclick=async()=>{const fs=[...$("s").files];if(!fs.length)return say("בחר קודם קובץ");$("up").disabled=true;let n=0,err="";for(const f of fs){say("מעלה "+(n+1)+" מתוך "+fs.length+": "+f.name);try{songs(await api("/api/song?title="+encodeURIComponent(f.name),{method:"POST",headers:{"content-type":"application/octet-stream"},body:f}));n++}catch(x){err=f.name+": "+x.message;break}}say("עלו "+n+" קבצים. "+err);$("up").disabled=false;$("s").value=""};
 </script></html>`));
 
